@@ -40,7 +40,7 @@ yt-dlp --cookies <(cookie-jar use 1) "https://..."
 ### CLI
 
 ```bash
-git clone https://github.com/yourname/cookie-master
+git clone https://github.com/snowfox-rubait/cookie-master
 cd cookie-master/cookie-jar
 cargo build --release
 # binary at: ./target/release/cookie-jar
