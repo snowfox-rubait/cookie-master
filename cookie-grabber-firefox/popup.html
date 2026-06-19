@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Cookie Master</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      width: 420px;
+      background: #1a1a2e;
+      color: #e0e0e0;
+    }
+
+    header {
+      background: #16213e;
+      padding: 12px 16px;
+      border-bottom: 1px solid #0f3460;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    header h1 { font-size: 15px; font-weight: 600; color: #e94560; }
+    header span { font-size: 11px; color: #888; }
+
+    .tab-nav {
+      display: flex;
+      background: #16213e;
+      border-bottom: 1px solid #0f3460;
+    }
+    .tab-button {
+      flex: 1;
+      background: none;
+      border: none;
+      border-bottom: 2px solid transparent;
+      color: #888;
+      padding: 10px;
+      cursor: pointer;
+      font-size: 13px;
+      transition: all 0.15s;
+    }
+    .tab-button.active {
+      color: #e94560;
+      border-bottom-color: #e94560;
+    }
+    .tab-button:hover:not(.active) { color: #ccc; }
+
+    .tab-content { display: none; padding: 14px 16px; }
+    .tab-content.active { display: block; }
+
+    textarea {
+      width: 100%;
+      height: 160px;
+      background: #0f3460;
+      border: 1px solid #1a4a7a;
+      border-radius: 6px;
+      color: #a8d8ea;
+      font-family: "Fira Mono", "Consolas", monospace;
+      font-size: 11px;
+      padding: 8px;
+      resize: none;
+      outline: none;
+    }
+
+    .btn-row {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    button.primary {
+      background: #e94560;
+      color: white;
+      border: none;
+      padding: 9px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 0.15s;
+      flex: 1;
+    }
+    button.primary:hover { background: #c73652; }
+
+    button.secondary {
+      background: #0f3460;
+      color: #aaa;
+      border: 1px solid #1a4a7a;
+      padding: 9px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+      transition: background 0.15s;
+    }
+    button.secondary:hover { background: #1a4a7a; color: #fff; }
+
+    #status {
+      margin-top: 10px;
+      font-size: 12px;
+      color: #888;
+      min-height: 18px;
+      word-break: break-word;
+    }
+
+    label {
+      display: block;
+      font-size: 12px;
+      color: #888;
+      margin-bottom: 4px;
+      margin-top: 12px;
+    }
+    label:first-child { margin-top: 0; }
+
+    input[type="text"], input[type="number"] {
+      width: 100%;
+      background: #0f3460;
+      border: 1px solid #1a4a7a;
+      border-radius: 6px;
+      color: #e0e0e0;
+      font-size: 13px;
+      padding: 8px 10px;
+      outline: none;
+    }
+    input:focus { border-color: #e94560; }
+
+    #settings-status {
+      margin-top: 10px;
+      font-size: 12px;
+      min-height: 18px;
+    }
+
+    .hint {
+      font-size: 11px;
+      color: #555;
+      margin-top: 4px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>🍪 Cookie Master</h1>
+    <span>secure cookie transport</span>
+  </header>
+
+  <div class="tab-nav">
+    <button class="tab-button active" data-tab="main">Cookies</button>
+    <button class="tab-button" data-tab="settings">Settings</button>
+  </div>
+
+  <div id="main" class="tab-content active">
+    <textarea id="cookie-output" readonly placeholder="Loading cookies…"></textarea>
+    <div class="btn-row">
+      <button class="secondary" id="copy-button">Copy</button>
+      <button class="primary" id="send-to-jar">Send to Jar 🔐</button>
+    </div>
+    <div id="status"></div>
+  </div>
+
+  <div id="settings" class="tab-content">
+    <label for="jar-pubkey">Cookie Jar Public Key</label>
+    <input type="text" id="jar-pubkey" placeholder="age1...">
+    <p class="hint">Get this from <code>cookie-jar pubkey</code></p>
+
+    <label for="jar-profile">Profile Name</label>
+    <input type="text" id="jar-profile" placeholder="Default">
+    <p class="hint">Label for this cookie set (e.g. "Work", "YouTube")</p>
+
+    <label for="jar-port">Listener Port</label>
+    <input type="number" id="jar-port" value="38192" min="1024" max="65535">
+    <p class="hint">Must match the port cookie-jar listen uses (default: 38192)</p>
+
+    <label for="jar-token">Auth Token</label>
+    <input type="text" id="jar-token" placeholder="Paste token from: cookie-jar token">
+    <p class="hint">Run <code>cookie-jar token</code> in your terminal to get this.</p>
+
+    <div class="btn-row" style="margin-top:14px;">
+      <button class="primary" id="save-settings">Save Settings</button>
+    </div>
+    <div id="settings-status"></div>
+  </div>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

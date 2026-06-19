@@ -1,0 +1,33 @@
+# Rust / Cargo
+/target
+**/.target
+**/target/
+
+# Build artifacts
+*.rs.bk
+*.pdb
+
+# Environment & secrets
+.env
+*.env
+config.json
+*.db
+jar.db
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+
+# Temporary files
+tmp/
+temp/

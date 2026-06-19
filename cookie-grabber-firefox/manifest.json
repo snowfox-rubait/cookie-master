@@ -1,0 +1,24 @@
+{
+  "manifest_version": 2,
+  "name": "Cookie Master — Grabber (Firefox)",
+  "version": "0.2.0",
+  "description": "Securely encrypt and send browser cookies to your local Cookie Jar CLI.",
+  "permissions": [
+    "cookies",
+    "activeTab",
+    "downloads",
+    "storage",
+    "clipboardWrite",
+    "<all_urls>"
+  ],
+  "browser_action": {
+    "default_popup": "popup.html"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "cookie-master@rubait.snowfox",
+      "strict_min_version": "109.0"
+    }
+  },
+  "content_security_policy": "script-src 'self'; object-src 'self'"
+}

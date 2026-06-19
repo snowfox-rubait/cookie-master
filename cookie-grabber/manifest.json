@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Cookie Master — Grabber",
+  "version": "0.2.0",
+  "description": "Securely encrypt and send browser cookies to your local Cookie Jar CLI.",
+  "permissions": ["cookies", "activeTab", "downloads", "storage", "clipboardWrite"],
+  "host_permissions": ["<all_urls>"],
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  }
+}
