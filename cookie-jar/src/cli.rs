@@ -37,23 +37,22 @@ pub enum Commands {
     /// List all stored cookie profiles.
     List,
 
-    /// Decrypt and stream a cookie profile to stdout (use with process substitution).
+    /// Decrypt and stream a cookie profile to stdout.
     ///
-    /// Password priority: --password flag > COOKIE_JAR_PASSWORD env var > interactive prompt.
+    /// Requires running `cookie-jar unlock` first.
     ///
     /// Examples:
-    ///   cookie-jar use 3                                        # interactive prompt
-    ///   COOKIE_JAR_PASSWORD=pass cookie-jar use 3              # env var (use with read -s)
+    ///   cookie-jar use 3                                        # standard output
+    ///   cookie-jar use 3 | yt-dlp --cookies - "https://..."     # stdin pipe
     ///   yt-dlp --cookies <(cookie-jar use 3) "https://..."     # process substitution
     Use {
         /// The ID of the cookie profile to use (from `list`).
         id: i64,
-        /// Master password (avoid; prefer env var COOKIE_JAR_PASSWORD).
-        #[arg(long)]
-        password: Option<String>,
     },
 
     /// Export decrypted cookie profile(s) to Netscape .txt files on disk.
+    ///
+    /// Requires running `cookie-jar unlock` first.
     ///
     /// Examples:
     ///   cookie-jar export 3                   # export profile ID 3
@@ -68,10 +67,10 @@ pub enum Commands {
         /// Output directory (defaults to current directory).
         #[arg(long)]
         out: Option<String>,
-        /// Master password (prefer env var COOKIE_JAR_PASSWORD).
-        #[arg(long)]
-        password: Option<String>,
     },
+
+    /// Unlock the cookie jar temporarily (for 1 minute) by entering the master password.
+    Unlock,
 
     /// Start the local listener server for the browser extension.
     Listen,
@@ -110,8 +109,34 @@ struct SavePayload {
     encrypted_cookies: String,
 }
 
+#[derive(Deserialize, serde::Serialize)]
+struct UnlockPayload {
+    decrypted_private_key: String,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct UnlockResponse {
+    status: String,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct DecryptPayload {
+    encrypted_cookies: String,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct DecryptResponse {
+    decrypted_cookies: String,
+}
+
+struct UnlockedState {
+    key: x25519::Identity,
+    expires_at: std::time::Instant,
+}
+
 struct ListenerState {
     token: String,
+    unlocked: tokio::sync::RwLock<Option<UnlockedState>>,
 }
 
 /// Compute HMAC-SHA256(key=token, msg=body) and return lowercase hex.
@@ -176,6 +201,140 @@ async fn save_handler(
     }
 }
 
+async fn unlock_handler(
+    State(state): State<Arc<ListenerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, String) {
+    let auth = headers
+        .get("Authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let expected_bearer = format!("Bearer {}", state.token);
+    if auth != expected_bearer {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
+    }
+
+    let provided_sig = headers
+        .get("X-Signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let expected_sig = compute_hmac(&state.token, &body);
+
+    if !constant_time_eq(provided_sig.as_bytes(), expected_sig.as_bytes()) {
+        return (StatusCode::UNAUTHORIZED, "Invalid signature".to_string());
+    }
+
+    let payload: UnlockPayload = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    let key: x25519::Identity = match payload.decrypted_private_key.parse() {
+        Ok(k) => k,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid private key format".to_string()),
+    };
+
+    let expires_at = std::time::Instant::now() + std::time::Duration::from_secs(60);
+
+    {
+        let mut lock = state.unlocked.write().await;
+        *lock = Some(UnlockedState { key, expires_at });
+    }
+
+    println!("🔓  Cookie Jar unlocked via CLI for 1 minute.");
+
+    let state_clone = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let mut lock = state_clone.unlocked.write().await;
+        if let Some(ref current) = *lock {
+            if std::time::Instant::now() >= current.expires_at {
+                *lock = None;
+                println!("🔒  Cookie Jar locked automatically (1 minute elapsed).");
+            }
+        }
+    });
+
+    let resp = UnlockResponse { status: "Unlocked".to_string() };
+    (StatusCode::OK, serde_json::to_string(&resp).unwrap())
+}
+
+async fn decrypt_handler(
+    State(state): State<Arc<ListenerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, String) {
+    use base64::{engine::general_purpose, Engine as _};
+
+    let auth = headers
+        .get("Authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let expected_bearer = format!("Bearer {}", state.token);
+    if auth != expected_bearer {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
+    }
+
+    let provided_sig = headers
+        .get("X-Signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let expected_sig = compute_hmac(&state.token, &body);
+
+    if !constant_time_eq(provided_sig.as_bytes(), expected_sig.as_bytes()) {
+        return (StatusCode::UNAUTHORIZED, "Invalid signature".to_string());
+    }
+
+    let payload: DecryptPayload = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    let lock = state.unlocked.read().await;
+    let unlocked = match &*lock {
+        Some(u) => u,
+        None => return (StatusCode::PRECONDITION_FAILED, "Locked".to_string()),
+    };
+
+    if std::time::Instant::now() >= unlocked.expires_at {
+        drop(lock);
+        let mut lock = state.unlocked.write().await;
+        *lock = None;
+        return (StatusCode::PRECONDITION_FAILED, "Locked".to_string());
+    }
+
+    let enc_bytes = match general_purpose::STANDARD.decode(&payload.encrypted_cookies) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid base64: {}", e)),
+    };
+
+    let decryptor = match age::Decryptor::new(&enc_bytes[..]) {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid encrypted blob: {}", e)),
+    };
+
+    let mut reader = match decryptor.decrypt(std::iter::once(&unlocked.key as &dyn age::Identity)) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Decryption failed: {}", e)),
+    };
+
+    let mut decrypted = Vec::new();
+    if let Err(e) = reader.read_to_end(&mut decrypted) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to read decrypted data: {}", e));
+    }
+
+    let decrypted_str = match String::from_utf8(decrypted) {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Invalid UTF-8 in decrypted data: {}", e)),
+    };
+
+    let response = DecryptResponse { decrypted_cookies: decrypted_str };
+    (StatusCode::OK, serde_json::to_string(&response).unwrap())
+}
+
 /// Constant-time byte slice comparison to prevent timing side-channels.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -194,10 +353,13 @@ pub async fn handle_listen() -> Result<()> {
 
     let state = Arc::new(ListenerState {
         token: config.listener_token.clone(),
+        unlocked: tokio::sync::RwLock::new(None),
     });
 
     let app = Router::new()
         .route("/save", post(save_handler))
+        .route("/unlock", post(unlock_handler))
+        .route("/decrypt", post(decrypt_handler))
         .layer(cors)
         .with_state(state);
 
@@ -304,23 +466,82 @@ pub fn handle_list() -> Result<()> {
     Ok(())
 }
 
-// ─── password resolution ──────────────────────────────────────────────────────
+// ─── client helper ───────────────────────────────────────────────────────────
 
-/// Resolve master password: flag > env var > interactive prompt.
-/// Prompts go to stderr so stdout stays clean for process substitution.
-pub fn resolve_password(flag: Option<String>) -> Result<age::secrecy::SecretString> {
-    if let Some(p) = flag {
-        return Ok(age::secrecy::SecretString::from(p));
+async fn call_listener<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+    endpoint: &str,
+    payload: &T,
+) -> Result<R> {
+    let config = config::load_config().context("Cookie jar is not initialized. Run `cookie-jar init` first.")?;
+    let body_str = serde_json::to_string(payload)?;
+    let signature = compute_hmac(&config.listener_token, body_str.as_bytes());
+
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:38192{}", endpoint);
+
+    let res = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {}", config.listener_token))
+        .header("X-Signature", signature)
+        .body(body_str)
+        .send()
+        .await
+        .context("Failed to connect to the Cookie Jar listener. Is it running? Start it with `cookie-jar listen`.")?;
+
+    if res.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+        bail!("🔒  Cookie Jar is locked. Run `cookie-jar unlock` first.");
     }
-    if let Ok(p) = std::env::var("COOKIE_JAR_PASSWORD") {
-        if !p.is_empty() {
-            return Ok(age::secrecy::SecretString::from(p));
-        }
+
+    if !res.status().is_success() {
+        let status = res.status();
+        let err_text = res.text().await.unwrap_or_default();
+        bail!("Listener returned error {}: {}", status, err_text);
     }
+
+    let resp_obj = res.json::<R>().await.context("Failed to parse listener response")?;
+    Ok(resp_obj)
+}
+
+pub async fn handle_unlock() -> Result<()> {
+    let config = config::load_config().context("Cookie Jar is not initialized. Run `cookie-jar init` first.")?;
+
     eprint!("🔑  Master password to unlock jar: ");
     std::io::stderr().flush()?;
-    let p = read_password().context("Failed to read password")?;
-    Ok(age::secrecy::SecretString::from(p))
+    let password = read_password().context("Failed to read password")?;
+    let secret_password = age::secrecy::SecretString::from(password);
+
+    // Decrypt the private key locally to verify password is correct
+    let enc_privkey_bytes = config.encrypted_private_key_bytes()?;
+    let privkey_decryptor = age::Decryptor::new(&enc_privkey_bytes[..])
+        .context("Failed to parse encrypted private key")?;
+    let scrypt_identity = age::scrypt::Identity::new(secret_password);
+
+    let mut privkey_bytes: Vec<u8> = vec![];
+    let mut privkey_reader = privkey_decryptor
+        .decrypt(std::iter::once(&scrypt_identity as &dyn age::Identity))
+        .context("Wrong master password")?;
+    privkey_reader
+        .read_to_end(&mut privkey_bytes)
+        .context("Failed to read decrypted private key")?;
+
+    let private_key_str =
+        String::from_utf8(privkey_bytes).context("Private key is not valid UTF-8")?;
+
+    // Verify it parses correctly
+    let _: x25519::Identity = private_key_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Failed to parse private key — config may be corrupt"))?;
+
+    // Send it to the listener
+    let payload = UnlockPayload {
+        decrypted_private_key: private_key_str,
+    };
+
+    let resp: UnlockResponse = call_listener("/unlock", &payload).await?;
+    println!("✅  {}", resp.status);
+    println!("    Extraction allowed for the next 1 minute.");
+    Ok(())
 }
 
 // ─── decrypt helper ──────────────────────────────────────────────────────────
@@ -367,25 +588,34 @@ pub fn decrypt_profile_cookies(id: i64, password: age::secrecy::SecretString) ->
 
 // ─── use ─────────────────────────────────────────────────────────────────────
 
-pub fn handle_use(id: i64, password_flag: Option<String>) -> Result<()> {
-    let password = resolve_password(password_flag)?;
-    let decrypted = decrypt_profile_cookies(id, password)?;
+pub async fn handle_use(id: i64) -> Result<()> {
+    use base64::{engine::general_purpose, Engine as _};
+
+    let profile = db::get_profile(id)
+        .with_context(|| format!("No profile with ID {}. Run `list`.", id))?;
+
+    let payload = DecryptPayload {
+        encrypted_cookies: general_purpose::STANDARD.encode(&profile.encrypted_cookies),
+    };
+
+    let resp: DecryptResponse = call_listener("/decrypt", &payload).await?;
 
     let stdout = std::io::stdout();
     let mut handle = stdout.lock();
-    handle.write_all(&decrypted)?;
+    handle.write_all(resp.decrypted_cookies.as_bytes())?;
     handle.flush()?;
     Ok(())
 }
 
 // ─── export ──────────────────────────────────────────────────────────────────
 
-pub fn handle_export(
+pub async fn handle_export(
     id: Option<i64>,
     all: bool,
     out_dir: Option<String>,
-    password_flag: Option<String>,
 ) -> Result<()> {
+    use base64::{engine::general_purpose, Engine as _};
+
     if !all && id.is_none() {
         bail!("Provide a profile ID or pass --all.");
     }
@@ -408,15 +638,13 @@ pub fn handle_export(
         return Ok(());
     }
 
-    // Resolve password once for all profiles
-    let password = resolve_password(password_flag)?;
-
     for profile in &profiles_to_export {
-        // Re-wrap the secret string for each profile (SecretString is not Clone)
-        let pass_str = password.expose_secret().to_string();
-        let pass = age::secrecy::SecretString::from(pass_str);
+        let payload = DecryptPayload {
+            encrypted_cookies: general_purpose::STANDARD.encode(&profile.encrypted_cookies),
+        };
 
-        let decrypted = decrypt_profile_cookies(profile.id, pass)
+        let resp: DecryptResponse = call_listener("/decrypt", &payload)
+            .await
             .with_context(|| format!("Failed to decrypt profile ID {}", profile.id))?;
 
         // Build a safe filename: <site>_<profile>.txt
@@ -428,7 +656,7 @@ pub fn handle_export(
         let filename = format!("{}_{}.txt", safe(&profile.site), safe(&profile.profile));
         let file_path = out_path.join(&filename);
 
-        std::fs::write(&file_path, &decrypted)
+        std::fs::write(&file_path, resp.decrypted_cookies.as_bytes())
             .with_context(|| format!("Failed to write '{}'", file_path.display()))?;
 
         println!(

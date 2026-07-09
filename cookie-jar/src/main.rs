@@ -9,10 +9,11 @@ async fn main() -> Result<()> {
     match &cli.command {
         Commands::Init => cookie_jar::cli::handle_init()?,
         Commands::List => cookie_jar::cli::handle_list()?,
-        Commands::Use { id, password } => cookie_jar::cli::handle_use(*id, password.clone())?,
-        Commands::Export { id, all, out, password } => {
-            cookie_jar::cli::handle_export(*id, *all, out.clone(), password.clone())?
+        Commands::Use { id } => cookie_jar::cli::handle_use(*id).await?,
+        Commands::Export { id, all, out } => {
+            cookie_jar::cli::handle_export(*id, *all, out.clone()).await?
         }
+        Commands::Unlock => cookie_jar::cli::handle_unlock().await?,
         Commands::Listen => cookie_jar::cli::handle_listen().await?,
         Commands::Token => cookie_jar::cli::handle_token()?,
         Commands::Pubkey => cookie_jar::cli::handle_pubkey()?,

@@ -108,8 +108,9 @@ cookie-jar token                   # print listener auth token
 cookie-jar tui                     # interactive TUI
 ```
 
-### With yt-dlp (process substitution)
+### With yt-dlp
 
+#### Linux / macOS (Process Substitution)
 ```bash
 # Safest: interactive prompt — password never appears in process list or shell history
 cookie-jar use 1 | ...  # will prompt on stderr
@@ -121,6 +122,13 @@ yt-dlp --cookies <(cookie-jar use 1) "https://www.youtube.com/watch?v=..."
 
 # Avoid: --password flag appears in `ps aux`, visible to all users on the machine
 cookie-jar use 1 --password "yourpass" | ...
+```
+
+#### Windows / Cross-platform (Stdin Piping)
+On Windows (where process substitution is not natively available in standard shell prompts), you can pipe the decrypted cookies directly to stdin:
+```powershell
+# Interactive prompt will show on stderr; decrypted cookies stream to stdin
+cookie-jar use 1 | yt-dlp --cookies - "https://www.youtube.com/watch?v=..."
 ```
 
 ### Password priority
