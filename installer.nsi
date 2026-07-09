@@ -28,7 +28,7 @@ Section "Install"
 
   # Copy CLI binary
   DetailPrint "Copying cookie-jar CLI binary..."
-  File "cookie-jar\target\x86_64-pc-windows-msvc\release\cookie-jar.exe"
+  File /oname=cookie-jar.exe "dist\cookie-jar-windows-x86_64.exe"
   
   # Copy extensions
   DetailPrint "Copying browser extensions..."
