@@ -14,6 +14,7 @@ async fn main() -> Result<()> {
             cookie_jar::cli::handle_export(*id, *all, out.clone()).await?
         }
         Commands::Unlock => cookie_jar::cli::handle_unlock().await?,
+        Commands::Update => cookie_jar::cli::handle_update().await?,
         Commands::Listen => cookie_jar::cli::handle_listen().await?,
         Commands::Token => cookie_jar::cli::handle_token()?,
         Commands::Pubkey => cookie_jar::cli::handle_pubkey()?,

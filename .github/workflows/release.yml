@@ -55,11 +55,17 @@ jobs:
           mkdir -p dist
           mv cookie-jar/target/${{ matrix.platform.target }}/release/${{ matrix.platform.bin }} dist/${{ matrix.platform.asset_name }}
 
+      - name: Build Windows Installer (NSIS)
+        if: matrix.platform.os-name == 'Windows-x86_64'
+        run: |
+          makensis installer.nsi
+          mv cookie-master-installer.exe dist/
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.platform.asset_name }}
-          path: dist/${{ matrix.platform.asset_name }}
+          name: ${{ matrix.platform.asset_name }}-artifacts
+          path: dist/
 
   bundle-extensions:
     name: Bundle Browser Extensions
@@ -104,6 +110,7 @@ jobs:
             artifacts/cookie-jar-macos-x86_64
             artifacts/cookie-jar-macos-aarch64
             artifacts/cookie-jar-windows-x86_64.exe
+            artifacts/cookie-master-installer.exe
             artifacts/cookie-grabber-chrome.zip
             artifacts/cookie-grabber-firefox.zip
         env:

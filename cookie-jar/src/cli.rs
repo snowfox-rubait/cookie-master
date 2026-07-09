@@ -72,6 +72,9 @@ pub enum Commands {
     /// Unlock the cookie jar temporarily (for 1 minute) by entering the master password.
     Unlock,
 
+    /// Check for updates and install the latest version automatically.
+    Update,
+
     /// Start the local listener server for the browser extension.
     Listen,
 
@@ -700,5 +703,92 @@ pub fn handle_rename(id: i64, new_name: &str) -> Result<()> {
     } else {
         bail!("No profile found with ID {}", id);
     }
+    Ok(())
+}
+
+// ─── update ──────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+pub async fn handle_update() -> Result<()> {
+    let current_version = env!("CARGO_PKG_VERSION");
+    println!("Checking for updates... (Current version: v{})", current_version);
+
+    let client = reqwest::Client::builder()
+        .user_agent("cookie-jar")
+        .build()?;
+
+    let release: GithubRelease = client
+        .get("https://api.github.com/repos/snowfox-rubait/cookie-master/releases/latest")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let latest_version = release.tag_name.trim_start_matches('v');
+    if latest_version == current_version {
+        println!("You are already running the latest version (v{}).", current_version);
+        return Ok(());
+    }
+
+    println!("A new version is available: v{} -> v{}", current_version, latest_version);
+    
+    // Detect platform and download appropriate asset
+    let target_asset_name = if cfg!(target_os = "windows") {
+        "cookie-master-installer.exe"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "cookie-jar-macos-aarch64"
+        } else {
+            "cookie-jar-macos-x86_64"
+        }
+    } else {
+        "cookie-jar-linux-x86_64"
+    };
+
+    let asset = release.assets.iter().find(|a| a.name == target_asset_name)
+        .ok_or_else(|| anyhow::anyhow!("No release asset found for this platform: {}", target_asset_name))?;
+
+    println!("Downloading update from {}...", asset.browser_download_url);
+    let bytes = client.get(&asset.browser_download_url).send().await?.bytes().await?;
+
+    let current_exe = std::env::current_exe()?;
+    
+    if cfg!(target_os = "windows") {
+        let temp_dir = std::env::temp_dir();
+        let installer_path = temp_dir.join("cookie-master-installer.exe");
+        std::fs::write(&installer_path, &bytes)?;
+        println!("Running installer...");
+        std::process::Command::new(installer_path)
+            .spawn()
+            .context("Failed to start installer")?;
+        println!("Installer started. This process will now exit.");
+        std::process::exit(0);
+    } else {
+        let temp_file = current_exe.with_extension("tmp");
+        std::fs::write(&temp_file, &bytes)?;
+        
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp_file, std::fs::Permissions::from_mode(0o755))?;
+        }
+
+        std::fs::rename(&temp_file, &current_exe)
+            .context("Failed to replace binary. Try running with sudo if permissions are restricted.")?;
+        println!("Successfully updated to v{}!", latest_version);
+    }
+
     Ok(())
 }
