@@ -55,6 +55,12 @@ jobs:
           mkdir -p dist
           mv cookie-jar/target/${{ matrix.platform.target }}/release/${{ matrix.platform.bin }} dist/${{ matrix.platform.asset_name }}
 
+      - name: Install NSIS
+        if: matrix.platform.os-name == 'Windows-x86_64'
+        run: |
+          choco install nsis -y
+          echo "C:\Program Files (x86)\NSIS" >> $GITHUB_PATH
+
       - name: Build Windows Installer (NSIS)
         if: matrix.platform.os-name == 'Windows-x86_64'
         run: |
