@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-binaries:
+    name: Build - ${{ matrix.platform.os-name }}
+    runs-on: ${{ matrix.platform.image }}
+    strategy:
+      matrix:
+        platform:
+          - os-name: Linux-x86_64
+            image: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: cookie-jar
+            asset_name: cookie-jar-linux-x86_64
+          - os-name: macOS-x86_64
+            image: macos-latest
+            target: x86_64-apple-darwin
+            bin: cookie-jar
+            asset_name: cookie-jar-macos-x86_64
+          - os-name: macOS-aarch64
+            image: macos-latest
+            target: aarch64-apple-darwin
+            bin: cookie-jar
+            asset_name: cookie-jar-macos-aarch64
+          - os-name: Windows-x86_64
+            image: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: cookie-jar.exe
+            asset_name: cookie-jar-windows-x86_64.exe
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform.target }}
+
+      - name: Build binary
+        working-directory: cookie-jar
+        run: cargo build --release --target ${{ matrix.platform.target }}
+
+      - name: Rename binary for release
+        run: |
+          mkdir -p dist
+          mv cookie-jar/target/${{ matrix.platform.target }}/release/${{ matrix.platform.bin }} dist/${{ matrix.platform.asset_name }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform.asset_name }}
+          path: dist/${{ matrix.platform.asset_name }}
+
+  bundle-extensions:
+    name: Bundle Browser Extensions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create extension zip files
+        run: |
+          mkdir -p dist
+          zip -r dist/cookie-grabber-chrome.zip cookie-grabber
+          zip -r dist/cookie-grabber-firefox.zip cookie-grabber-firefox
+
+      - name: Upload extension artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: extensions
+          path: dist/*.zip
+
+  create-release:
+    name: Create GitHub Release
+    needs: [build-binaries, bundle-extensions]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create Release and Upload Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/cookie-jar-linux-x86_64
+            artifacts/cookie-jar-macos-x86_64
+            artifacts/cookie-jar-macos-aarch64
+            artifacts/cookie-jar-windows-x86_64.exe
+            artifacts/cookie-grabber-chrome.zip
+            artifacts/cookie-grabber-firefox.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
