@@ -1,0 +1,75 @@
+name: Bug report
+description: Report a bug (never attach real cookies, keys, tokens, or bundles)
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security warning:** never attach or paste real cookies, age private
+        keys/identities, auth tokens, passwords, or encrypted cookie bundles.
+        Redact logs before posting; reproduce with a dummy site/profile if you can.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - cookie-jar CLI
+        - cookie-jar TUI
+        - Chrome/Chromium extension (cookie-grabber)
+        - Firefox extension (cookie-grabber-firefox)
+        - Install / release
+        - Docs
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and version
+      description: e.g. Firefox 133, Zen, Chromium 131 — write "n/a" if not extension-related
+      placeholder: Firefox 133
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: Arch Linux / macOS 14 / Windows 11
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: cookie-jar --version, extension version from its manifest, or commit hash
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps, dummy site/profile only
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / error output (redacted)
+      description: Remove cookies, keys, tokens, passwords, and personal paths before posting
+      render: shell
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Redaction check
+      options:
+        - label: I confirm this report contains no real cookies, keys, tokens, passwords, or bundles
+          required: true
