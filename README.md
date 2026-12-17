@@ -1,8 +1,52 @@
 # 🍪 Cookie Master
 
-A secure, local-first tool for capturing, encrypting, and managing browser cookies — built for power users who need cookies outside the browser (e.g. `yt-dlp`, `gallery-dl`, `curl`).
+**Capture browser cookies without ever storing or transporting them in plaintext** — the extension encrypts them with your [age](https://age-encryption.org/) public key inside the browser, a local Rust CLI (`cookie-jar`) stores only ciphertext, and decryption happens on demand, in memory, streamed to tools like `yt-dlp`, `gallery-dl`, or `curl`. For power users who need their own logged-in cookies outside the browser and refuse to keep a plaintext `cookies.txt` around.
 
-Cookies never leave your machine unencrypted. The browser extension encrypts them with your public key **before** sending, so the local listener never sees plaintext. Decryption happens only on demand, in memory, never written to disk.
+**Status:** personal project, usable today — latest release [v0.1.0](https://github.com/snowfox-rubait/cookie-master/releases) (CLI binaries + extension zips + Windows installer), extension version 0.2.0, MIT licensed. No telemetry, no accounts, no server: everything runs on your machine. Expect rough edges; bug reports welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
+> **Never share real cookies, age private keys/identities, auth tokens, passwords, or encrypted bundles** — not in issues, PRs, screenshots, or chat. Anyone with your cookies has your sessions. Use dummy data (`example.com`, throwaway keys) for reports and demos.
+
+## The Cookie Master ecosystem
+
+Three repos, one idea: **cookies are encrypted with [age](https://age-encryption.org/) inside the browser, before they leave it** — everything downstream only ever handles ciphertext, and decryption happens on demand, in memory.
+
+| Repo | What it does | Use it when |
+|---|---|---|
+| [cookie-master](https://github.com/snowfox-rubait/cookie-master) | Desktop version: extension encrypts and sends to a local `cookie-jar` listener (127.0.0.1 only); Rust CLI + TUI decrypts on demand to stdout | You want cookies on your own machine for `yt-dlp`, `gallery-dl`, `curl` |
+| [cookie-master-bot](https://github.com/snowfox-rubait/cookie-master-bot) | Bot/headless version: extension downloads an age-encrypted bundle file; `cookie-jar import` stores ciphertext; no listener, no TUI | Cookies must travel over an untrusted channel (e.g. Telegram) to a server/bot |
+| [yt-dlp-cookie-master](https://github.com/snowfox-rubait/yt-dlp-cookie-master) | yt-dlp plugin that calls `cookie-jar use` and injects decrypted cookies into yt-dlp in memory | You use yt-dlp and don't want a plaintext `cookies.txt` or process-substitution wrappers |
+
+## Quickstart
+
+```bash
+# 1. Get cookie-jar: download a binary from the latest release, use install.sh,
+#    or build from source (Rust 1.75+):
+git clone https://github.com/snowfox-rubait/cookie-master
+cd cookie-master/cookie-jar && cargo build --release
+# binary at ./target/release/cookie-jar
+
+# 2. Initialize (sets master password, generates age keypair + listener token)
+cookie-jar init
+cookie-jar pubkey   # paste into extension Settings
+cookie-jar token    # paste into extension Settings
+
+# 3. Load the extension unpacked:
+#    Chrome/Chromium: chrome://extensions/ -> Developer mode -> Load unpacked -> cookie-grabber/
+#    Firefox: about:debugging#/runtime/this-firefox -> Load Temporary Add-on -> a file in cookie-grabber-firefox/
+
+# 4. Start the listener, visit a site, open the extension, click Send
+cookie-jar listen
+cookie-jar list
+
+# 5. Use cookies without a plaintext file on disk
+yt-dlp --cookies <(cookie-jar use 1) "https://www.youtube.com/watch?v=..."
+```
+
+Full setup, usage, TUI keys, and security notes are below.
+
+## Screenshots / demo
+
+_No screenshots yet — deliberately: captures must use dummy data only, never a real session. Tracked in [issue #3](https://github.com/snowfox-rubait/cookie-master/issues/3) (extension popup with a dummy site, `cookie-jar list`/TUI with an `example.com` profile). Contributions welcome; see the issue for the exact shot list and redaction rules._
 
 ---
 
@@ -183,10 +227,7 @@ Files: `config.json` (public key + encrypted private key + listener token) and `
 
 ## Contributing
 
-Bug reports and PRs are welcome. For larger changes, open an issue first to discuss.
-
-- Keep the no-external-runtime philosophy (no Node, no Python deps for the CLI)
-- Run `cargo clippy` and `cargo fmt` before submitting
+Bug reports and PRs are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, tests, and the security rules (never attach real cookies/keys/tokens). For larger changes, open an issue first to discuss. Security reports: [SECURITY.md](SECURITY.md).
 
 ## License
 

@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Cookie Master (desktop)
+    url: https://github.com/snowfox-rubait/cookie-master/issues
+    about: Desktop extension + local listener + CLI/TUI issues
+  - name: Cookie Master Bot (headless)
+    url: https://github.com/snowfox-rubait/cookie-master-bot/issues
+    about: Encrypted bundle import / bot runtime issues
+  - name: yt-dlp plugin
+    url: https://github.com/snowfox-rubait/yt-dlp-cookie-master/issues
+    about: yt-dlp plugin issues
