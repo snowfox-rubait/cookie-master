@@ -42,10 +42,34 @@ if [ -z "$DOWNLOAD_URL" ]; then
     exit 1
 fi
 
-# 3. Download the binary
+# 3. Download the binary and verify it against the release SHA256SUMS
 TEMP_BIN=$(mktemp)
 echo "📥 Downloading binary..."
-curl -L -o "$TEMP_BIN" "$DOWNLOAD_URL"
+curl -fsSL -o "$TEMP_BIN" "$DOWNLOAD_URL"
+
+SUMS_URL=$(echo "$RELEASE_JSON" | grep "browser_download_url" | grep "SHA256SUMS" | cut -d '"' -f 4)
+if [ -z "$SUMS_URL" ]; then
+    echo "❌ Release has no SHA256SUMS; refusing to install unverified binary."
+    rm -f "$TEMP_BIN"
+    exit 1
+fi
+EXPECTED=$(curl -fsSL "$SUMS_URL" | awk -v a="$ASSET_NAME" '$2 == a || $2 == "*" a {print $1}')
+if [ -z "$EXPECTED" ]; then
+    echo "❌ No checksum entry for $ASSET_NAME in SHA256SUMS; refusing to install."
+    rm -f "$TEMP_BIN"
+    exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL=$(sha256sum "$TEMP_BIN" | awk '{print $1}')
+else
+    ACTUAL=$(shasum -a 256 "$TEMP_BIN" | awk '{print $1}')
+fi
+if [ "$ACTUAL" != "$EXPECTED" ]; then
+    echo "❌ Checksum mismatch for $ASSET_NAME (expected $EXPECTED, got $ACTUAL); refusing to install."
+    rm -f "$TEMP_BIN"
+    exit 1
+fi
+echo "✅ Checksum verified."
 chmod +x "$TEMP_BIN"
 
 # 4. Install the binary to /usr/local/bin
