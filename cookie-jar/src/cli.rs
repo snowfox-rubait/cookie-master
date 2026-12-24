@@ -720,6 +720,61 @@ struct GithubAsset {
     browser_download_url: String,
 }
 
+/// Name of the checksum file published with each release (see `.github/workflows`).
+const SHA256SUMS_ASSET: &str = "SHA256SUMS";
+
+/// Check `bytes` against the entry for `asset_name` in a `sha256sum`-format file.
+///
+/// Fails closed: no entry, a malformed entry or a different hash is an error.
+/// The checksums come from the same release as the binary, so this catches a
+/// corrupted download or one swapped asset, not a fully compromised release.
+fn verify_sha256(sums: &str, asset_name: &str, bytes: &[u8]) -> Result<()> {
+    let mut expected = None;
+    for line in sums.lines() {
+        let Some((hash, name)) = line.trim_end().split_once(char::is_whitespace) else {
+            continue;
+        };
+        // `sha256sum` writes "<hash>  <name>", or "<hash> *<name>" in binary mode.
+        let name = name.trim_start();
+        let name = name.strip_prefix('*').unwrap_or(name);
+        if name == asset_name {
+            if expected.is_some() {
+                bail!(
+                    "{} lists {} more than once; refusing to update.",
+                    SHA256SUMS_ASSET,
+                    asset_name
+                );
+            }
+            expected = Some(hash);
+        }
+    }
+    let expected = expected.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} has no entry for {}; refusing to install an unverified update.",
+            SHA256SUMS_ASSET,
+            asset_name
+        )
+    })?;
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!(
+            "{} entry for {} is not a SHA-256 hash; refusing to update.",
+            SHA256SUMS_ASSET,
+            asset_name
+        );
+    }
+    use sha2::Digest;
+    let actual = hex::encode(Sha256::digest(bytes));
+    if !actual.eq_ignore_ascii_case(expected) {
+        bail!(
+            "Checksum mismatch for {}: expected {}, downloaded file is {}. The current binary was not changed.",
+            asset_name,
+            expected,
+            actual
+        );
+    }
+    Ok(())
+}
+
 pub async fn handle_update() -> Result<()> {
     let current_version = env!("CARGO_PKG_VERSION");
     println!("Checking for updates... (Current version: v{})", current_version);
@@ -760,8 +815,38 @@ pub async fn handle_update() -> Result<()> {
     let asset = release.assets.iter().find(|a| a.name == target_asset_name)
         .ok_or_else(|| anyhow::anyhow!("No release asset found for this platform: {}", target_asset_name))?;
 
+    // The release's SHA256SUMS must list this asset, or nothing is downloaded (#7).
+    let sums_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == SHA256SUMS_ASSET)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Release v{} has no {} asset; refusing to install an unverified update.",
+                latest_version,
+                SHA256SUMS_ASSET
+            )
+        })?;
+    let sums = client
+        .get(&sums_asset.browser_download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
     println!("Downloading update from {}...", asset.browser_download_url);
-    let bytes = client.get(&asset.browser_download_url).send().await?.bytes().await?;
+    let bytes = client
+        .get(&asset.browser_download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    // Checked before anything is written, so on any failure the current binary is untouched.
+    verify_sha256(&sums, target_asset_name, &bytes)?;
+    println!("Checksum verified against {}.", SHA256SUMS_ASSET);
 
     let current_exe = std::env::current_exe()?;
     
@@ -791,4 +876,65 @@ pub async fn handle_update() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use sha2::Digest;
+
+    const ASSET: &str = "cookie-jar-macos-x86_64";
+
+    fn sha(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn matching_hash_passes() {
+        let bytes = b"dummy binary bytes";
+        let sums = format!(
+            "{}  cookie-jar-linux-x86_64\n{}  {}\n",
+            sha(b"other"),
+            sha(bytes),
+            ASSET
+        );
+        verify_sha256(&sums, ASSET, bytes).unwrap();
+        // binary-mode entries and upper-case hex are accepted too
+        let sums = format!("{} *{}\n", sha(bytes).to_uppercase(), ASSET);
+        verify_sha256(&sums, ASSET, bytes).unwrap();
+    }
+
+    #[test]
+    fn mismatched_hash_is_rejected() {
+        let sums = format!("{}  {}\n", sha(b"what the release listed"), ASSET);
+        let err = verify_sha256(&sums, ASSET, b"dummy tampered bytes").unwrap_err();
+        assert!(err.to_string().contains("Checksum mismatch"), "{err}");
+    }
+
+    #[test]
+    fn missing_entry_is_rejected() {
+        let sums = format!("{}  cookie-jar-linux-x86_64\n", sha(b"dummy"));
+        let err = verify_sha256(&sums, ASSET, b"dummy").unwrap_err();
+        assert!(err.to_string().contains("no entry"), "{err}");
+        assert!(verify_sha256("", ASSET, b"dummy").is_err());
+    }
+
+    #[test]
+    fn names_must_match_exactly() {
+        let bytes = b"dummy";
+        // a longer name that starts with the asset's name is a different asset
+        let sums = format!("{}  {}-old\n", sha(bytes), ASSET);
+        assert!(verify_sha256(&sums, ASSET, bytes).is_err());
+        let sums = format!("{}  {}\n", sha(bytes), "cookie-jar-macos");
+        assert!(verify_sha256(&sums, ASSET, bytes).is_err());
+    }
+
+    #[test]
+    fn malformed_or_duplicate_entries_are_rejected() {
+        let bytes = b"dummy";
+        let short = format!("{}  {}\n", &sha(bytes)[..40], ASSET);
+        assert!(verify_sha256(&short, ASSET, bytes).is_err());
+        let twice = format!("{h}  {a}\n{h}  {a}\n", h = sha(bytes), a = ASSET);
+        assert!(verify_sha256(&twice, ASSET, bytes).is_err());
+    }
 }
