@@ -46,7 +46,15 @@ Full setup, usage, TUI keys, and security notes are below.
 
 ## Screenshots / demo
 
-_No screenshots yet — deliberately: captures must use dummy data only, never a real session. Tracked in [issue #3](https://github.com/snowfox-rubait/cookie-master/issues/3) (extension popup with a dummy site, `cookie-jar list`/TUI with an `example.com` profile). Contributions welcome; see the issue for the exact shot list and redaction rules._
+Captured with a throwaway profile and jar, dummy data only — no real
+cookies, keys, tokens, or sessions. Regenerate with
+`python3 -u scripts/capture_demo.py`.
+
+![Cookie Master popup Cookies tab showing one dummy cookie for example.com in Netscape format, with Copy and Send to Jar buttons](docs/images/popup.png)
+
+![Cookie Master popup Settings tab with blank public key and auth token fields, Default profile name and listener port 38192](docs/images/popup-settings.png)
+
+![cookie-jar list terminal output showing one dummy profile: ID 1, example.com, Default](docs/images/cookie-jar-list.png)
 
 ---
 
