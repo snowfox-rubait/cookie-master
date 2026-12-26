@@ -24,6 +24,8 @@ async function saveSettings(publicKey, profile, port, token) {
   });
 }
 
+// NOTE: browser.* (promise API), not chrome.* — Firefox's chrome.* is
+// callback-only and returns undefined, so awaiting it throws.
 // ── Cookies ───────────────────────────────────────────────────────────────────
 
 function formatNetscape(cookies) {
@@ -41,9 +43,9 @@ async function getCookies(tab) {
   const url    = new URL(tab.url);
   const domain = url.hostname;
   let cookies  = [];
-  try { cookies = await chrome.cookies.getAll({ url: tab.url, partitionKey: {} }); } catch {}
-  if (!cookies.length) try { cookies = await chrome.cookies.getAll({ url: tab.url }); } catch {}
-  if (!cookies.length) cookies = await chrome.cookies.getAll({ domain });
+  try { cookies = await browser.cookies.getAll({ url: tab.url, partitionKey: {} }); } catch {}
+  if (!cookies.length) try { cookies = await browser.cookies.getAll({ url: tab.url }); } catch {}
+  if (!cookies.length) cookies = await browser.cookies.getAll({ domain });
   return { cookies, domain };
 }
 
@@ -71,7 +73,7 @@ const cookieOutput = document.getElementById("cookie-output");
 const statusEl     = document.getElementById("status");
 
 (async () => {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
   if (!tab) return;
   const { cookies, domain } = await getCookies(tab);
   if (!cookies.length) {
@@ -120,7 +122,7 @@ document.getElementById("send-to-jar").addEventListener("click", async () => {
     setStatus(statusEl, "No cookies to send.", "error"); return;
   }
 
-  const [tab]  = await chrome.tabs.query({ active: true, currentWindow: true });
+  const [tab]  = await browser.tabs.query({ active: true, currentWindow: true });
   const domain = new URL(tab.url).hostname;
 
   setStatus(statusEl, "🔒 Encrypting…");
