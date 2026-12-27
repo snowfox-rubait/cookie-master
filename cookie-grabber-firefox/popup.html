@@ -62,6 +62,10 @@
       resize: none;
       outline: none;
     }
+    textarea.cookie-hidden {
+      filter: blur(6px);
+      user-select: none;
+    }
 
     .btn-row {
       display: flex;
@@ -149,8 +153,9 @@
   </div>
 
   <div id="main" class="tab-content active">
-    <textarea id="cookie-output" readonly placeholder="Loading cookies…"></textarea>
+    <textarea id="cookie-output" class="cookie-hidden" readonly aria-label="Cookie text (hidden)" placeholder="Loading cookies…"></textarea>
     <div class="btn-row">
+      <button class="secondary" id="toggle-cookie-visibility" aria-controls="cookie-output" aria-pressed="false">Show cookie</button>
       <button class="secondary" id="copy-button">Copy</button>
       <button class="primary" id="send-to-jar">Send to Jar 🔐</button>
     </div>

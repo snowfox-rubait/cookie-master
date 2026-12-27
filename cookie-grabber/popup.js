@@ -83,6 +83,17 @@ const statusEl     = document.getElementById("status");
   }
 })();
 
+// ── Show / hide cookie text ─────────────────────────────────────────────────
+// Blurred by default so opening the popup does not expose cookie values to
+// anyone looking at the screen. Copy and Send to Jar read the value either way.
+
+document.getElementById("toggle-cookie-visibility").addEventListener("click", (event) => {
+  const hidden = cookieOutput.classList.toggle("cookie-hidden");
+  event.currentTarget.textContent = hidden ? "Show cookie" : "Hide cookie";
+  event.currentTarget.setAttribute("aria-pressed", String(!hidden));
+  cookieOutput.setAttribute("aria-label", hidden ? "Cookie text (hidden)" : "Cookie text");
+});
+
 // ── Copy ──────────────────────────────────────────────────────────────────────
 
 document.getElementById("copy-button").addEventListener("click", async () => {
