@@ -13,6 +13,10 @@ pub struct CookieProfile {
     /// Per-install identity sent by the extension; `None` for legacy rows
     /// saved by an extension that predates it (#13).
     pub unique_id: Option<String>,
+    /// Key the blob was encrypted to (`config::key_id_for`). `None` for
+    /// rows saved before key ids existed; those belong to whatever key
+    /// was current then, and rotation re-encrypts them like the rest.
+    pub key_id: Option<String>,
 }
 
 impl CookieProfile {
@@ -56,7 +60,8 @@ const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS cookies (
             profile           TEXT NOT NULL,
             encrypted_cookies BLOB NOT NULL,
             created_at        TEXT NOT NULL DEFAULT (datetime('now')),
-            unique_id         TEXT
+            unique_id         TEXT,
+            key_id            TEXT
         );";
 
 /// Rows are unique per (site, install) when the extension sent an install
@@ -82,6 +87,11 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
         .is_some();
     if table_exists && !has_column(conn, "cookies", "unique_id")? {
         migrate_add_unique_id(conn)?;
+    }
+    if table_exists && !has_column(conn, "cookies", "key_id")? {
+        // Plain ADD COLUMN is enough here (unlike unique_id, no inline
+        // UNIQUE constraint to rebuild around). Legacy rows keep NULL.
+        conn.execute_batch("ALTER TABLE cookies ADD COLUMN key_id TEXT;")?;
     }
     conn.execute_batch(CREATE_TABLE)?;
     conn.execute_batch(CREATE_INDEXES)?;
@@ -113,8 +123,8 @@ fn migrate_add_unique_id(conn: &Connection) -> Result<()> {
     tx.execute_batch("ALTER TABLE cookies RENAME TO cookies_pre_unique_id;")?;
     tx.execute_batch(CREATE_TABLE)?;
     tx.execute_batch(
-        "INSERT INTO cookies (id, site, profile, encrypted_cookies, created_at, unique_id)
-         SELECT id, site, profile, encrypted_cookies, created_at, NULL
+        "INSERT INTO cookies (id, site, profile, encrypted_cookies, created_at, unique_id, key_id)
+         SELECT id, site, profile, encrypted_cookies, created_at, NULL, NULL
          FROM cookies_pre_unique_id;
          DROP TABLE cookies_pre_unique_id;",
     )?;
@@ -157,7 +167,7 @@ pub fn list_profiles() -> Result<Vec<CookieProfile>> {
 /// `list_profiles` on a given connection (tests use an in-memory database).
 fn list_profiles_with_conn(conn: &Connection) -> Result<Vec<CookieProfile>> {
     let mut stmt = conn.prepare(
-        "SELECT id, site, profile, encrypted_cookies, created_at, unique_id
+        "SELECT id, site, profile, encrypted_cookies, created_at, unique_id, key_id
          FROM cookies ORDER BY site, profile, id",
     )?;
 
@@ -170,6 +180,7 @@ fn list_profiles_with_conn(conn: &Connection) -> Result<Vec<CookieProfile>> {
                 encrypted_cookies: row.get(3)?,
                 created_at: row.get(4)?,
                 unique_id: row.get(5)?,
+                key_id: row.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -184,7 +195,7 @@ pub fn get_profile(id: i64) -> Result<CookieProfile> {
 /// `get_profile` on a given connection.
 fn get_profile_with_conn(conn: &Connection, id: i64) -> Result<CookieProfile> {
     let profile = conn.query_row(
-        "SELECT id, site, profile, encrypted_cookies, created_at, unique_id
+        "SELECT id, site, profile, encrypted_cookies, created_at, unique_id, key_id
          FROM cookies WHERE id = ?1",
         params![id],
         |row| {
@@ -195,6 +206,7 @@ fn get_profile_with_conn(conn: &Connection, id: i64) -> Result<CookieProfile> {
                 encrypted_cookies: row.get(3)?,
                 created_at: row.get(4)?,
                 unique_id: row.get(5)?,
+                key_id: row.get(6)?,
             })
         },
     )?;
@@ -215,9 +227,17 @@ pub fn save_profile(
     site: &str,
     profile: &str,
     unique_id: Option<&str>,
+    key_id: Option<&str>,
     encrypted_cookies_b64: &str,
 ) -> Result<SaveAction> {
-    save_profile_with_conn(&open_db()?, site, profile, unique_id, encrypted_cookies_b64)
+    save_profile_with_conn(
+        &open_db()?,
+        site,
+        profile,
+        unique_id,
+        key_id,
+        encrypted_cookies_b64,
+    )
 }
 
 /// `save_profile` on a given connection.
@@ -226,6 +246,7 @@ fn save_profile_with_conn(
     site: &str,
     profile: &str,
     unique_id: Option<&str>,
+    key_id: Option<&str>,
     encrypted_cookies_b64: &str,
 ) -> Result<SaveAction> {
     if let Some(uid) = unique_id {
@@ -241,24 +262,24 @@ fn save_profile_with_conn(
         Some(uid) => {
             let own = tx.execute(
                 "UPDATE cookies
-                 SET encrypted_cookies = ?1, created_at = datetime('now')
-                 WHERE site = ?2 AND unique_id = ?3",
-                params![encrypted_bytes, site, uid],
+                 SET encrypted_cookies = ?1, key_id = ?2, created_at = datetime('now')
+                 WHERE site = ?3 AND unique_id = ?4",
+                params![encrypted_bytes, key_id, site, uid],
             )?;
             let claimed = own == 0
                 && tx.execute(
                     "UPDATE cookies
-                     SET encrypted_cookies = ?1, unique_id = ?2, created_at = datetime('now')
-                     WHERE site = ?3 AND profile = ?4 AND unique_id IS NULL",
-                    params![encrypted_bytes, uid, site, profile],
+                     SET encrypted_cookies = ?1, unique_id = ?2, key_id = ?3, created_at = datetime('now')
+                     WHERE site = ?4 AND profile = ?5 AND unique_id IS NULL",
+                    params![encrypted_bytes, uid, key_id, site, profile],
                 )? == 1;
             if own == 1 || claimed {
                 SaveAction::Updated
             } else {
                 tx.execute(
-                    "INSERT INTO cookies (site, profile, encrypted_cookies, unique_id)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![site, profile, encrypted_bytes, uid],
+                    "INSERT INTO cookies (site, profile, encrypted_cookies, unique_id, key_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![site, profile, encrypted_bytes, uid, key_id],
                 )?;
                 SaveAction::Inserted
             }
@@ -266,16 +287,16 @@ fn save_profile_with_conn(
         None => {
             let updated = tx.execute(
                 "UPDATE cookies
-                 SET encrypted_cookies = ?1, created_at = datetime('now')
-                 WHERE site = ?2 AND profile = ?3 AND unique_id IS NULL",
-                params![encrypted_bytes, site, profile],
+                 SET encrypted_cookies = ?1, key_id = ?2, created_at = datetime('now')
+                 WHERE site = ?3 AND profile = ?4 AND unique_id IS NULL",
+                params![encrypted_bytes, key_id, site, profile],
             )?;
             if updated == 1 {
                 SaveAction::Updated
             } else {
                 tx.execute(
-                    "INSERT INTO cookies (site, profile, encrypted_cookies) VALUES (?1, ?2, ?3)",
-                    params![site, profile, encrypted_bytes],
+                    "INSERT INTO cookies (site, profile, encrypted_cookies, key_id) VALUES (?1, ?2, ?3, ?4)",
+                    params![site, profile, encrypted_bytes, key_id],
                 )?;
                 SaveAction::Inserted
             }
@@ -306,6 +327,30 @@ fn rename_profile_with_conn(conn: &Connection, id: i64, new_profile: &str) -> Re
         params![new_profile, id],
     )?;
     Ok(rows_affected > 0)
+}
+
+/// Replace every row's ciphertext + key_id in ONE transaction (rotation).
+/// Either all rows move to the new key or none do; there is no state where
+/// half the jar needs the old key and half the new.
+pub fn replace_all_encrypted(rows: &[(i64, Vec<u8>)], key_id: &str) -> Result<()> {
+    replace_all_encrypted_with_conn(&open_db()?, rows, key_id)
+}
+
+fn replace_all_encrypted_with_conn(
+    conn: &Connection,
+    rows: &[(i64, Vec<u8>)],
+    key_id: &str,
+) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    for (id, blob) in rows {
+        let n = tx.execute(
+            "UPDATE cookies SET encrypted_cookies = ?1, key_id = ?2 WHERE id = ?3",
+            params![blob, key_id, id],
+        )?;
+        anyhow::ensure!(n == 1, "profile {id} vanished during rotation");
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -345,7 +390,7 @@ mod tests {
     fn save_inserts_a_new_profile() {
         let conn = memory_db();
         let action =
-            save_profile_with_conn(&conn, "example.com", "Default", None, &b64(FAKE_A)).unwrap();
+            save_profile_with_conn(&conn, "example.com", "Default", None, None, &b64(FAKE_A)).unwrap();
         assert_eq!(action, SaveAction::Inserted);
         assert_eq!(
             rows(&conn),
@@ -356,11 +401,11 @@ mod tests {
     #[test]
     fn save_same_site_and_profile_updates_in_place() {
         let conn = memory_db();
-        save_profile_with_conn(&conn, "example.com", "Default", None, &b64(FAKE_A)).unwrap();
+        save_profile_with_conn(&conn, "example.com", "Default", None, None, &b64(FAKE_A)).unwrap();
         let id = list_profiles_with_conn(&conn).unwrap()[0].id;
 
         let action =
-            save_profile_with_conn(&conn, "example.com", "Default", None, &b64(FAKE_B)).unwrap();
+            save_profile_with_conn(&conn, "example.com", "Default", None, None, &b64(FAKE_B)).unwrap();
         assert_eq!(action, SaveAction::Updated);
 
         let all = list_profiles_with_conn(&conn).unwrap();
@@ -372,9 +417,9 @@ mod tests {
     #[test]
     fn same_profile_name_on_another_site_is_a_new_row() {
         let conn = memory_db();
-        save_profile_with_conn(&conn, "example.com", "Default", None, &b64(FAKE_A)).unwrap();
+        save_profile_with_conn(&conn, "example.com", "Default", None, None, &b64(FAKE_A)).unwrap();
         let action =
-            save_profile_with_conn(&conn, "example.org", "Default", None, &b64(FAKE_B)).unwrap();
+            save_profile_with_conn(&conn, "example.org", "Default", None, None, &b64(FAKE_B)).unwrap();
         assert_eq!(action, SaveAction::Inserted);
         assert_eq!(list_profiles_with_conn(&conn).unwrap().len(), 2);
     }
@@ -383,7 +428,7 @@ mod tests {
     fn save_rejects_a_payload_that_is_not_base64() {
         let conn = memory_db();
         assert!(
-            save_profile_with_conn(&conn, "example.com", "Default", None, "not base64 !!").is_err()
+            save_profile_with_conn(&conn, "example.com", "Default", None, None, "not base64 !!").is_err()
         );
         assert!(rows(&conn).is_empty(), "nothing is stored");
     }
@@ -397,7 +442,7 @@ mod tests {
             ("example.org", "Default"),
             ("example.com", "Default"),
         ] {
-            save_profile_with_conn(&conn, site, profile, None, &b64(FAKE_A)).unwrap();
+            save_profile_with_conn(&conn, site, profile, None, None, &b64(FAKE_A)).unwrap();
         }
         let order: Vec<(String, String)> =
             rows(&conn).into_iter().map(|(s, p, _)| (s, p)).collect();
@@ -415,7 +460,7 @@ mod tests {
     #[test]
     fn get_returns_the_row_by_id_and_errors_for_an_unknown_id() {
         let conn = memory_db();
-        save_profile_with_conn(&conn, "example.com", "Default", None, &b64(FAKE_A)).unwrap();
+        save_profile_with_conn(&conn, "example.com", "Default", None, None, &b64(FAKE_A)).unwrap();
         let id = list_profiles_with_conn(&conn).unwrap()[0].id;
 
         let got = get_profile_with_conn(&conn, id).unwrap();
@@ -432,8 +477,8 @@ mod tests {
     #[test]
     fn delete_removes_the_row_and_reports_whether_it_existed() {
         let conn = memory_db();
-        save_profile_with_conn(&conn, "example.com", "Default", None, &b64(FAKE_A)).unwrap();
-        save_profile_with_conn(&conn, "example.com", "Work", None, &b64(FAKE_B)).unwrap();
+        save_profile_with_conn(&conn, "example.com", "Default", None, None, &b64(FAKE_A)).unwrap();
+        save_profile_with_conn(&conn, "example.com", "Work", None, None, &b64(FAKE_B)).unwrap();
         let id = list_profiles_with_conn(&conn).unwrap()[0].id;
 
         assert!(delete_profile_with_conn(&conn, id).unwrap());
@@ -450,7 +495,7 @@ mod tests {
     #[test]
     fn rename_changes_only_the_profile_name() {
         let conn = memory_db();
-        save_profile_with_conn(&conn, "example.com", "Default", None, &b64(FAKE_A)).unwrap();
+        save_profile_with_conn(&conn, "example.com", "Default", None, None, &b64(FAKE_A)).unwrap();
         let id = list_profiles_with_conn(&conn).unwrap()[0].id;
 
         assert!(rename_profile_with_conn(&conn, id, "Personal").unwrap());
@@ -470,8 +515,8 @@ mod tests {
     #[test]
     fn rename_onto_an_existing_site_profile_pair_fails_and_changes_nothing() {
         let conn = memory_db();
-        save_profile_with_conn(&conn, "example.com", "Default", None, &b64(FAKE_A)).unwrap();
-        save_profile_with_conn(&conn, "example.com", "Work", None, &b64(FAKE_B)).unwrap();
+        save_profile_with_conn(&conn, "example.com", "Default", None, None, &b64(FAKE_A)).unwrap();
+        save_profile_with_conn(&conn, "example.com", "Work", None, None, &b64(FAKE_B)).unwrap();
         let work = list_profiles_with_conn(&conn).unwrap()[1].id;
 
         assert!(rename_profile_with_conn(&conn, work, "Default").is_err());
@@ -486,7 +531,7 @@ mod tests {
     const ID_B: &str = "bbbbbbbb-2222-4222-8222-222222222222";
 
     fn save(conn: &Connection, uid: Option<&str>, fake: &[u8]) -> SaveAction {
-        save_profile_with_conn(conn, "example.com", "Default", uid, &b64(fake)).unwrap()
+        save_profile_with_conn(conn, "example.com", "Default", uid, None, &b64(fake)).unwrap()
     }
 
     #[test]
@@ -633,7 +678,7 @@ mod tests {
         ] {
             assert!(!is_valid_unique_id(bad), "{bad:?}");
             assert!(
-                save_profile_with_conn(&conn, "example.com", "Default", Some(bad), &b64(FAKE_A))
+                save_profile_with_conn(&conn, "example.com", "Default", Some(bad), None, &b64(FAKE_A))
                     .is_err(),
                 "{bad:?}"
             );
@@ -658,6 +703,72 @@ mod tests {
 
     /// A jar created before #13, with gaps in its ids (a deleted row) and
     /// fixed timestamps, so the test can see that nothing is renumbered.
+    #[test]
+    fn save_stores_key_id_and_update_replaces_it() {
+        let conn = memory_db();
+        save_profile_with_conn(&conn, "example.com", "Default", None, Some("key-one"), &b64(FAKE_A))
+            .unwrap();
+        assert_eq!(
+            list_profiles_with_conn(&conn).unwrap()[0].key_id.as_deref(),
+            Some("key-one")
+        );
+        save_profile_with_conn(&conn, "example.com", "Default", None, Some("key-two"), &b64(FAKE_B))
+            .unwrap();
+        let all = list_profiles_with_conn(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].key_id.as_deref(), Some("key-two"));
+    }
+
+    #[test]
+    fn legacy_db_without_key_id_migrates_with_null() {
+        // Post-#13 shape: unique_id present, key_id absent.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cookies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                site TEXT NOT NULL, profile TEXT NOT NULL,
+                encrypted_cookies BLOB NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                unique_id TEXT
+            );
+            INSERT INTO cookies (site, profile, encrypted_cookies)
+            VALUES ('example.com', 'Default', X'0102');",
+        )
+        .unwrap();
+        ensure_schema(&conn).unwrap();
+        ensure_schema(&conn).unwrap(); // idempotent
+        let all = list_profiles_with_conn(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].key_id, None, "legacy row backfills as NULL");
+        assert_eq!(all[0].encrypted_cookies, vec![1, 2]);
+    }
+
+    #[test]
+    fn replace_all_encrypted_moves_every_row_atomically() {
+        let conn = memory_db();
+        save_profile_with_conn(&conn, "example.com", "Default", None, Some("old"), &b64(FAKE_A))
+            .unwrap();
+        save_profile_with_conn(&conn, "example.org", "Default", None, None, &b64(FAKE_A)).unwrap();
+        let ids: Vec<i64> = list_profiles_with_conn(&conn)
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        let rows: Vec<(i64, Vec<u8>)> = ids.iter().map(|id| (*id, FAKE_B.to_vec())).collect();
+        replace_all_encrypted_with_conn(&conn, &rows, "new").unwrap();
+        for p in list_profiles_with_conn(&conn).unwrap() {
+            assert_eq!(p.encrypted_cookies, FAKE_B);
+            assert_eq!(p.key_id.as_deref(), Some("new"));
+        }
+        // A vanished id aborts the whole transaction: nothing changes.
+        let bad = vec![(ids[0], FAKE_A.to_vec()), (ids[0] + 100, FAKE_A.to_vec())];
+        assert!(replace_all_encrypted_with_conn(&conn, &bad, "newer").is_err());
+        for p in list_profiles_with_conn(&conn).unwrap() {
+            assert_eq!(p.encrypted_cookies, FAKE_B, "rolled back");
+            assert_eq!(p.key_id.as_deref(), Some("new"));
+        }
+    }
+
     fn pre_13_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -738,7 +849,7 @@ mod tests {
         );
 
         // The AUTOINCREMENT counter came along: a deleted id is never reused.
-        save_profile_with_conn(&conn, "example.edu", "Default", None, &b64(FAKE_A)).unwrap();
+        save_profile_with_conn(&conn, "example.edu", "Default", None, None, &b64(FAKE_A)).unwrap();
         let new_id = list_profiles_with_conn(&conn)
             .unwrap()
             .into_iter()
@@ -764,7 +875,7 @@ mod tests {
         assert!(dup.is_err());
         // ...and the first install to save claims the migrated row in place.
         assert_eq!(
-            save_profile_with_conn(&conn, "example.com", "Default", Some(ID_A), &b64(FAKE_A))
+            save_profile_with_conn(&conn, "example.com", "Default", Some(ID_A), None, &b64(FAKE_A))
                 .unwrap(),
             SaveAction::Updated
         );

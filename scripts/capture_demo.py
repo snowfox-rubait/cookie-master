@@ -441,8 +441,20 @@ def main():
                 ciphertext_b64 = base64.b64encode(
                     b"EXAMPLE-DUMMY-CIPHERTEXT-NOT-REAL").decode()
                 how = "POST /save with clearly-fake ciphertext marker (no age CLI)"
+            # /save requires the current key_id; ask the daemon for it the
+            # same authenticated way the extension does.
+            pk_body = b"{}"
+            pk_sig = hmac.new(token.encode(), pk_body, hashlib.sha256).hexdigest()
+            pk_req = urllib.request.Request(
+                f"http://127.0.0.1:{LISTEN_PORT}/pubkey", data=pk_body,
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {token}",
+                         "X-Signature": pk_sig})
+            with urllib.request.urlopen(pk_req, timeout=10) as resp:
+                key_id = json.loads(resp.read())["key_id"]
             body = json.dumps({"site": "example.com", "profile": "Default",
-                               "encrypted_cookies": ciphertext_b64}).encode()
+                               "encrypted_cookies": ciphertext_b64,
+                               "key_id": key_id}).encode()
             sig = hmac.new(token.encode(), body, hashlib.sha256).hexdigest()
             req = urllib.request.Request(
                 f"http://127.0.0.1:{LISTEN_PORT}/save", data=body,

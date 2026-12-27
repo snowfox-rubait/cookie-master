@@ -4,9 +4,10 @@ import { Encrypter } from "./age.js";
 
 async function loadSettings() {
   return new Promise((resolve) => {
-    chrome.storage.local.get(["jarPublicKey", "jarProfile", "jarPort", "jarToken"], (r) => {
+    chrome.storage.local.get(["jarPublicKey", "jarKeyId", "jarProfile", "jarPort", "jarToken"], (r) => {
       resolve({
         publicKey: r.jarPublicKey || "",
+        keyId:     r.jarKeyId     || "",
         profile:   r.jarProfile  || "Default",
         port:      r.jarPort     || 38192,
         token:     r.jarToken    || "",
@@ -15,13 +16,54 @@ async function loadSettings() {
   });
 }
 
-async function saveSettings(publicKey, profile, port, token) {
+async function saveSettings(publicKey, profile, port, token, keyId = "") {
   return new Promise((resolve) => {
     chrome.storage.local.set(
-      { jarPublicKey: publicKey, jarProfile: profile, jarPort: port, jarToken: token },
+      { jarPublicKey: publicKey, jarKeyId: keyId, jarProfile: profile, jarPort: port, jarToken: token },
       resolve
     );
   });
+}
+
+// ── Public key auto-fetch ─────────────────────────────────────────────────────
+// Pairing is the token alone: with it, the extension asks the daemon for
+// its current public key (POST /pubkey, same Bearer + HMAC auth as /save,
+// so a process squatting the port cannot substitute its own key). The
+// fetched key is cached; Send-to-Jar refreshes it first so a rotated jar
+// key is picked up, and a changed key is surfaced in the status line
+// rather than swapped silently. Pasting a key manually still works as a
+// fallback when the daemon is unreachable or too old to answer.
+
+async function fetchDaemonPubkey(settings) {
+  const bodyStr = "{}";
+  const signature = await hmacSha256Hex(settings.token, bodyStr);
+  const resp = await fetch(`http://127.0.0.1:${settings.port}/pubkey`, {
+    method:  "POST",
+    headers: {
+      "Content-Type":  "application/json",
+      "Authorization": `Bearer ${settings.token}`,
+      "X-Signature":   signature,
+    },
+    body: bodyStr,
+  });
+  if (!resp.ok) throw new Error(`daemon answered ${resp.status}`);
+  const data = await resp.json();
+  if (!data.public_key || !data.public_key.startsWith("age1") || !data.key_id) {
+    throw new Error("daemon returned no usable public key");
+  }
+  return { publicKey: data.public_key, keyId: data.key_id };
+}
+
+// Refresh settings.publicKey/keyId from the daemon and cache them.
+// Returns true when the key changed. Throws when the daemon cannot be
+// reached or rejects the token; the caller decides on the fallback.
+async function refreshPubkey(settings) {
+  const fetched = await fetchDaemonPubkey(settings);
+  const changed = !!settings.publicKey && fetched.publicKey !== settings.publicKey;
+  settings.publicKey = fetched.publicKey;
+  settings.keyId = fetched.keyId;
+  await saveSettings(settings.publicKey, settings.profile, settings.port, settings.token, settings.keyId);
+  return changed;
 }
 
 // NOTE: browser.* (promise API), not chrome.* — Firefox's chrome.* is
@@ -138,11 +180,24 @@ async function hmacSha256Hex(key, message) {
 document.getElementById("send-to-jar").addEventListener("click", async () => {
   const settings = await loadSettings();
 
-  if (!settings.publicKey.startsWith("age1")) {
-    setStatus(statusEl, "⚠ Set a valid public key in Settings first.", "error"); return;
-  }
   if (!settings.token) {
     setStatus(statusEl, "⚠ Set the listener auth token in Settings first.", "error"); return;
+  }
+
+  // Pick up the daemon's current key (first pairing, or after rotation).
+  let keyChanged = false;
+  try {
+    keyChanged = await refreshPubkey(settings);
+  } catch {
+    if (!settings.publicKey.startsWith("age1")) {
+      setStatus(statusEl, "⚠ No public key yet and the daemon did not answer — is `cookie-jar listen` running, and is the token right? Or paste the key in Settings.", "error"); return;
+    }
+    // Daemon unreachable/old: fall back to the cached or pasted key. The
+    // daemon rejects a stale key_id, so this cannot store undecryptable
+    // cookies; it can only fail with that clear error.
+  }
+  if (!settings.publicKey.startsWith("age1")) {
+    setStatus(statusEl, "⚠ Set a valid public key in Settings first.", "error"); return;
   }
   if (!cookieOutput.value || cookieOutput.value.startsWith("# No cookies")) {
     setStatus(statusEl, "No cookies to send.", "error"); return;
@@ -176,6 +231,7 @@ document.getElementById("send-to-jar").addEventListener("click", async () => {
       profile: settings.profile,
       encrypted_cookies: encryptedB64,
       unique_id: await getInstallId(),
+      key_id: settings.keyId || undefined,
     };
     const bodyStr = JSON.stringify(bodyObj);
     const signature = await hmacSha256Hex(settings.token, bodyStr);
@@ -191,7 +247,9 @@ document.getElementById("send-to-jar").addEventListener("click", async () => {
     });
     if (resp.ok) {
       const action = await resp.text();
-      setStatus(statusEl, `✅ ${action}: '${settings.profile}' / ${domain}`, "ok");
+      setStatus(statusEl, `✅ ${action}: '${settings.profile}' / ${domain}` + (keyChanged ? " (jar key had rotated — fetched the new public key)" : ""), "ok");
+    } else if (resp.status === 409) {
+      setStatus(statusEl, `❌ ${await resp.text()}`, "error");
     } else if (resp.status === 401) {
       setStatus(statusEl, "❌ Unauthorized — check your auth token in Settings.", "error");
     } else {
@@ -213,6 +271,15 @@ const settingsStatus = document.getElementById("settings-status");
 (async () => {
   const s = await loadSettings();
   pubkeyInput.value  = s.publicKey;
+  if (s.token && !s.publicKey) {
+    try {
+      await refreshPubkey(s);
+      pubkeyInput.value = s.publicKey;
+      setStatus(settingsStatus, "✓ Public key fetched from the daemon.", "ok");
+    } catch {
+      setStatus(settingsStatus, "No public key yet — start `cookie-jar listen`, then reopen Settings, or paste the key.", "error");
+    }
+  }
   profileInput.value = s.profile;
   portInput.value    = s.port;
   tokenInput.value   = s.token;
@@ -226,6 +293,7 @@ document.getElementById("save-settings").addEventListener("click", async () => {
   if (pk && !pk.startsWith("age1")) {
     setStatus(settingsStatus, "Public key must start with 'age1'.", "error"); return;
   }
-  await saveSettings(pk, pr, port, token);
+  const before = await loadSettings();
+  await saveSettings(pk, pr, port, token, pk === before.publicKey ? before.keyId : "");
   setStatus(settingsStatus, "✓ Settings saved.", "ok");
 });

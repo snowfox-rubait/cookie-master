@@ -27,8 +27,7 @@ cd cookie-master/cookie-jar && cargo build --release
 
 # 2. Initialize (sets master password, generates age keypair + listener token)
 cookie-jar init
-cookie-jar pubkey   # paste into extension Settings
-cookie-jar token    # paste into extension Settings
+cookie-jar token    # paste into extension Settings (the only pairing step)
 
 # 3. Load the extension unpacked:
 #    Chrome/Chromium: chrome://extensions/ -> Developer mode -> Load unpacked -> cookie-grabber/
@@ -123,13 +122,14 @@ Requires Rust 1.75+. No other system dependencies — SQLite is bundled.
 # 1. Initialize: sets master password, generates age keypair and listener token
 cookie-jar init
 
-# 2. Print your public key and auth token (also shown during init)
-cookie-jar pubkey
+# 2. Print your auth token (also shown during init)
 cookie-jar token
 
-# 3. Paste both into the extension → Settings tab:
-#      - "Cookie Jar Public Key" → output of pubkey
-#      - "Auth Token"            → output of token
+# 3. Paste it into the extension → Settings tab ("Auth Token").
+#    That is the whole pairing: with the token, the extension fetches
+#    the public key from the listener itself (authenticated POST
+#    /pubkey) and caches it. Pasting the key by hand
+#    (`cookie-jar pubkey`) still works as a fallback.
 
 # 4. Start the local listener
 cookie-jar listen
@@ -162,6 +162,7 @@ cookie-jar delete <id>             # delete a profile
 cookie-jar rename <id> <name>      # rename a profile
 cookie-jar pubkey                  # print public key
 cookie-jar token                   # print listener auth token
+cookie-jar rotate                  # rotate the age keypair (see below)
 cookie-jar tui                     # interactive TUI
 ```
 
@@ -212,6 +213,36 @@ The prompt always goes to stderr, so stdout stays clean for process substitution
 
 ---
 
+### Key rotation
+
+```bash
+# stop `cookie-jar listen` first, then:
+cookie-jar rotate     # prompts for the master password
+cookie-jar listen     # restart; the extension fetches the new key itself
+```
+
+`rotate` generates a fresh age keypair and re-encrypts every stored entry
+from the old key to the new one. Entries encrypted to a retired key would
+be undecryptable, so rotation is a migration, never a bare key swap:
+
+- Every row records the `key_id` it was encrypted to (a short hash of the
+  public key; pre-rotation rows have none and are migrated like the rest).
+  The listener rejects a save naming any other key — including an old
+  extension that sends no `key_id` — instead of storing ciphertext nobody
+  can decrypt. Update the extension and `cookie-jar` together.
+- Crash safety: the incoming identity is first written to the config as
+  `pending_rotation` (config writes are atomic: temp file, fsync, rename),
+  all entries are re-encrypted in memory (any entry that does not decrypt
+  with the current key aborts the rotation before anything changes), then
+  one SQLite transaction swaps every row. A crash before that commit
+  leaves the old key fully in charge; a crash after it leaves rows on the
+  new key with the new identity still in `pending_rotation`, and simply
+  re-running `cookie-jar rotate` finishes the job. The listener refuses
+  to start while a rotation is pending, so no save can slip in between.
+  Only after the swap is the old identity retired.
+- Changing the master password is not rotation (and is not a command
+  yet): it would only re-wrap the same identity.
+
 ## Security notes
 
 - The private key is stored encrypted with your master password (age scrypt). It is never stored in plaintext.
@@ -234,7 +265,7 @@ Determined by the OS via the `directories` crate (`ProjectDirs`):
 | macOS | `~/Library/Application Support/com.rubait.CookieJar/` |
 | Windows | `%APPDATA%\rubait\CookieJar\config\` |
 
-Files: `config.json` (public key + encrypted private key + listener token) and `jar.db` (SQLite).
+Files: `config.json` (public key + encrypted private key + listener token, plus rotation state while a rotation is in flight) and `jar.db` (SQLite).
 
 ---
 
