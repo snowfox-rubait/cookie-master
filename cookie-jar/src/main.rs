@@ -18,6 +18,7 @@ async fn main() -> Result<()> {
         Commands::Listen => cookie_jar::cli::handle_listen().await?,
         Commands::Token => cookie_jar::cli::handle_token()?,
         Commands::Pubkey => cookie_jar::cli::handle_pubkey()?,
+        Commands::Rotate => cookie_jar::cli::handle_rotate()?,
         Commands::Delete { id } => cookie_jar::cli::handle_delete(*id)?,
         Commands::Rename { id, name } => cookie_jar::cli::handle_rename(*id, name)?,
         Commands::Tui => cookie_jar::tui::run()?,

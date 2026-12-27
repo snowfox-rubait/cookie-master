@@ -81,9 +81,13 @@ pub enum Commands {
     /// Print the listener auth token to paste into the browser extension.
     Token,
 
-    /// Print the public key to paste into the browser extension.
+    /// Print the public key (the extension normally fetches it itself).
     #[command(name = "pubkey")]
     Pubkey,
+
+    /// Rotate the age keypair: re-encrypt every entry to a fresh key.
+    /// Stop `cookie-jar listen` first. Safe to re-run after a crash.
+    Rotate,
 
     /// Delete a stored cookie profile.
     Delete {
@@ -114,6 +118,16 @@ struct SavePayload {
     /// predate it, which then save through the legacy (site, profile) path.
     #[serde(default)]
     unique_id: Option<String>,
+    /// Key the extension encrypted to. Required since key rotation: a save
+    /// naming any other key is rejected instead of stored undecryptable.
+    #[serde(default)]
+    key_id: Option<String>,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct PubkeyResponse {
+    public_key: String,
+    key_id: String,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -143,7 +157,47 @@ struct UnlockedState {
 
 struct ListenerState {
     token: String,
+    public_key: String,
+    key_id: String,
     unlocked: tokio::sync::RwLock<Option<UnlockedState>>,
+}
+
+/// The one auth check every listener endpoint shares: Bearer token plus
+/// HMAC-SHA256 of the raw body, both constant-time. /pubkey included —
+/// the public key is not secret, but an unauthenticated answer could be
+/// substituted by anything squatting the port, and the extension would
+/// then encrypt cookies to the squatter.
+fn check_auth(state: &ListenerState, headers: &HeaderMap, body: &[u8]) -> bool {
+    let auth = headers
+        .get("Authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let expected_bearer = format!("Bearer {}", state.token);
+    if !constant_time_eq(auth.as_bytes(), expected_bearer.as_bytes()) {
+        return false;
+    }
+    let provided_sig = headers
+        .get("X-Signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let expected_sig = compute_hmac(&state.token, body);
+    constant_time_eq(provided_sig.as_bytes(), expected_sig.as_bytes())
+}
+
+async fn pubkey_handler(
+    State(state): State<Arc<ListenerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, String) {
+    if !check_auth(&state, &headers, &body) {
+        eprintln!("🚫  Rejected /pubkey — missing or invalid auth.");
+        return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
+    }
+    let resp = PubkeyResponse {
+        public_key: state.public_key.clone(),
+        key_id: state.key_id.clone(),
+    };
+    (StatusCode::OK, serde_json::to_string(&resp).unwrap())
 }
 
 /// Compute HMAC-SHA256(key=token, msg=body) and return lowercase hex.
@@ -160,30 +214,9 @@ async fn save_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, String) {
-    // ── 1. Bearer token check ────────────────────────────────────────────────
-    let auth = headers
-        .get("Authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let expected_bearer = format!("Bearer {}", state.token);
-    if auth != expected_bearer {
-        eprintln!("🚫  Rejected request — missing or invalid Bearer token.");
+    if !check_auth(&state, &headers, &body) {
+        eprintln!("🚫  Rejected request — missing or invalid auth.");
         return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
-    }
-
-    // ── 2. HMAC-SHA256 signature check ───────────────────────────────────────
-    // Extension sends: X-Signature: <hex(HMAC-SHA256(token, raw_json_body))>
-    let provided_sig = headers
-        .get("X-Signature")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let expected_sig = compute_hmac(&state.token, &body);
-
-    // Constant-time comparison to prevent timing attacks
-    if !constant_time_eq(provided_sig.as_bytes(), expected_sig.as_bytes()) {
-        eprintln!("🚫  Rejected request — HMAC signature mismatch.");
-        return (StatusCode::UNAUTHORIZED, "Invalid signature".to_string());
     }
 
     // ── 3. Parse and store ───────────────────────────────────────────────────
@@ -202,10 +235,37 @@ async fn save_handler(
         }
     }
 
+    // Stale-key protection: ciphertext for a retired key would be stored
+    // happily and only fail at decrypt time, when it is too late. Reject
+    // it here, while the extension can still re-fetch and re-encrypt.
+    // A missing key_id (pre-rotation extension) is rejected too: it may
+    // be encrypting to a retired key and there is no way to tell.
+    match payload.key_id.as_deref() {
+        None => {
+            eprintln!("🚫  Rejected save — no key_id (old extension?).");
+            return (
+                StatusCode::CONFLICT,
+                "Missing key_id: update the extension, or re-save Settings so it fetches the current public key.".to_string(),
+            );
+        }
+        Some(kid) if kid != state.key_id => {
+            eprintln!("🚫  Rejected save — stale key_id {kid}, current is {}.", state.key_id);
+            return (
+                StatusCode::CONFLICT,
+                format!(
+                    "Stale key_id {kid}: the jar key has rotated (current {}). Re-open the extension so it fetches the current public key, then send again.",
+                    state.key_id
+                ),
+            );
+        }
+        _ => {}
+    }
+
     match db::save_profile(
         &payload.site,
         &payload.profile,
         payload.unique_id.as_deref(),
+        payload.key_id.as_deref(),
         &payload.encrypted_cookies,
     ) {
         Ok(action) => {
@@ -225,24 +285,9 @@ async fn unlock_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, String) {
-    let auth = headers
-        .get("Authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let expected_bearer = format!("Bearer {}", state.token);
-    if auth != expected_bearer {
+
+    if !check_auth(&state, &headers, &body) {
         return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
-    }
-
-    let provided_sig = headers
-        .get("X-Signature")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let expected_sig = compute_hmac(&state.token, &body);
-
-    if !constant_time_eq(provided_sig.as_bytes(), expected_sig.as_bytes()) {
-        return (StatusCode::UNAUTHORIZED, "Invalid signature".to_string());
     }
 
     let payload: UnlockPayload = match serde_json::from_slice(&body) {
@@ -287,24 +332,8 @@ async fn decrypt_handler(
 ) -> (StatusCode, String) {
     use base64::{engine::general_purpose, Engine as _};
 
-    let auth = headers
-        .get("Authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let expected_bearer = format!("Bearer {}", state.token);
-    if auth != expected_bearer {
+    if !check_auth(&state, &headers, &body) {
         return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
-    }
-
-    let provided_sig = headers
-        .get("X-Signature")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let expected_sig = compute_hmac(&state.token, &body);
-
-    if !constant_time_eq(provided_sig.as_bytes(), expected_sig.as_bytes()) {
-        return (StatusCode::UNAUTHORIZED, "Invalid signature".to_string());
     }
 
     let payload: DecryptPayload = match serde_json::from_slice(&body) {
@@ -364,6 +393,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 pub async fn handle_listen() -> Result<()> {
     let config = config::load_config()?;
+    if config.pending_rotation.is_some() {
+        bail!(
+            "A key rotation was interrupted. Run `cookie-jar rotate` to finish it before starting the listener."
+        );
+    }
 
     let cors = CorsLayer::new()
         .allow_methods([Method::POST, Method::OPTIONS])
@@ -372,10 +406,13 @@ pub async fn handle_listen() -> Result<()> {
 
     let state = Arc::new(ListenerState {
         token: config.listener_token.clone(),
+        public_key: config.public_key.clone(),
+        key_id: config.key_id(),
         unlocked: tokio::sync::RwLock::new(None),
     });
 
     let app = Router::new()
+        .route("/pubkey", post(pubkey_handler))
         .route("/save", post(save_handler))
         .route("/unlock", post(unlock_handler))
         .route("/decrypt", post(decrypt_handler))
@@ -440,9 +477,10 @@ pub fn handle_init() -> Result<()> {
     db::init_db()?;
 
     println!("\n✅  Cookie Jar initialized!");
-    println!("\nYour public key:\n  {}", public_key);
+    println!("\nYour public key (key_id {}):\n  {}", config::key_id_for(&public_key), public_key);
     println!("\nYour listener auth token:\n  {}", token);
-    println!("\nPaste both into the Cookie Grabber extension → Settings.");
+    println!("\nPaste the token into the Cookie Grabber extension → Settings.");
+    println!("The extension fetches the public key from the listener itself.");
     Ok(())
 }
 
@@ -459,6 +497,194 @@ pub fn handle_pubkey() -> Result<()> {
 pub fn handle_token() -> Result<()> {
     let config = config::load_config()?;
     println!("{}", config.listener_token);
+    Ok(())
+}
+
+// ─── identity helpers ────────────────────────────────────────────────────────
+
+/// Unwrap a password-wrapped identity. Wrong password and corrupt blob
+/// are indistinguishable here, by design of age scrypt.
+fn unwrap_identity(
+    encrypted_private_key: &[u8],
+    password: age::secrecy::SecretString,
+) -> Result<x25519::Identity> {
+    let decryptor = age::Decryptor::new(encrypted_private_key)
+        .context("Failed to parse encrypted private key")?;
+    let scrypt_identity = age::scrypt::Identity::new(password);
+    let mut bytes: Vec<u8> = vec![];
+    decryptor
+        .decrypt(std::iter::once(&scrypt_identity as &dyn age::Identity))
+        .context("Wrong master password or corrupt key")?
+        .read_to_end(&mut bytes)
+        .context("Failed to read decrypted private key")?;
+    let text = String::from_utf8(bytes).context("Private key is not valid UTF-8")?;
+    text.parse()
+        .map_err(|_| anyhow::anyhow!("Failed to parse private key — config may be corrupt"))
+}
+
+fn wrap_identity(
+    identity: &x25519::Identity,
+    password: age::secrecy::SecretString,
+) -> Result<Vec<u8>> {
+    let encryptor = Encryptor::with_user_passphrase(password);
+    let mut wrapped: Vec<u8> = vec![];
+    let mut writer = encryptor.wrap_output(&mut wrapped)?;
+    writer.write_all(identity.to_string().expose_secret().as_bytes())?;
+    writer.finish()?;
+    Ok(wrapped)
+}
+
+fn encrypt_to(recipient: &x25519::Recipient, plaintext: &[u8]) -> Result<Vec<u8>> {
+    let encryptor = Encryptor::with_recipients(std::iter::once(recipient as &dyn age::Recipient))
+        .context("Failed to build encryptor")?;
+    let mut out: Vec<u8> = vec![];
+    let mut writer = encryptor.wrap_output(&mut out)?;
+    writer.write_all(plaintext)?;
+    writer.finish()?;
+    Ok(out)
+}
+
+fn decrypt_with(identity: &x25519::Identity, blob: &[u8]) -> Result<Vec<u8>> {
+    let decryptor = age::Decryptor::new(blob).context("Failed to parse encrypted blob")?;
+    let mut out: Vec<u8> = vec![];
+    decryptor
+        .decrypt(std::iter::once(identity as &dyn age::Identity))
+        .context("Failed to decrypt — wrong key?")?
+        .read_to_end(&mut out)
+        .context("Failed to read decrypted data")?;
+    Ok(out)
+}
+
+/// Re-encrypt every profile from `old` to `new`, in memory only. Rows
+/// already naming the new key (a crashed rotation that got its DB commit
+/// in) are kept as-is, which is what makes re-running `rotate` a resume
+/// instead of a second rotation. Any other row that does not decrypt
+/// with the old key aborts the whole rotation before anything is written.
+fn reencrypt_all(
+    profiles: &[db::CookieProfile],
+    old: &x25519::Identity,
+    new: &x25519::Identity,
+) -> Result<Vec<(i64, Vec<u8>)>> {
+    let new_key_id = config::key_id_for(&new.to_public().to_string());
+    let mut rows = Vec::with_capacity(profiles.len());
+    for p in profiles {
+        if p.key_id.as_deref() == Some(new_key_id.as_str()) {
+            rows.push((p.id, p.encrypted_cookies.clone()));
+            continue;
+        }
+        let plaintext = decrypt_with(old, &p.encrypted_cookies).with_context(|| {
+            format!(
+                "profile {} ({}/{}) does not decrypt with the current key;                  delete or re-save it, then rotate again",
+                p.id, p.site, p.profile
+            )
+        })?;
+        rows.push((p.id, encrypt_to(&new.to_public(), &plaintext)?));
+    }
+    Ok(rows)
+}
+
+// ─── rotate ──────────────────────────────────────────────────────────────────
+//
+// Crash-safety, in order. Config writes are atomic (temp+fsync+rename);
+// the DB swap is one SQLite transaction.
+//   1. Config gains `pending_rotation` (new identity, wrapped). Current
+//      key and every row still agree; listener refuses to start while
+//      pending is set, so no save can slip in mid-rotation.
+//   2. All rows re-encrypted in memory; any failure aborts here, before
+//      a single byte of the DB changes.
+//   3. One transaction swaps every row to the new ciphertext + key_id.
+//      Crash before commit: rows still old, pending still set, re-run
+//      `rotate` redoes it. Crash after commit: rows are new, config
+//      still names the old key but pending holds the new identity, and
+//      re-running `rotate` recognises the migrated rows and only
+//      finalises the config. Entries are never orphaned either way.
+//   4. Config swaps current=new, keeps outgoing as `previous_identity`.
+//   5. Config drops `previous_identity` (old key retired). A crash
+//      between 4 and 5 leaves a wrapped copy of the old identity that
+//      nothing uses; the next rotation overwrites it.
+
+pub fn handle_rotate() -> Result<()> {
+    use base64::{engine::general_purpose, Engine as _};
+
+    let mut cfg = config::load_config()
+        .context("Cookie Jar not initialized. Run `cookie-jar init` first.")?;
+
+    // A running listener would keep serving the old key (and accepting
+    // old-key saves) while rows move under it.
+    let addr: std::net::SocketAddr = "127.0.0.1:38192".parse().unwrap();
+    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok() {
+        bail!("Something is listening on 127.0.0.1:38192. Stop `cookie-jar listen` before rotating.");
+    }
+
+    eprint!("🔑  Master password to rotate keys: ");
+    std::io::stderr().flush()?;
+    let password = read_password().context("Failed to read password")?;
+    let secret = || age::secrecy::SecretString::from(password.clone());
+
+    let old_identity = unwrap_identity(&cfg.encrypted_private_key_bytes()?, secret())?;
+    if old_identity.to_public().to_string() != cfg.public_key {
+        bail!("Config public key does not match the wrapped private key; refusing to rotate.");
+    }
+
+    // Resume an interrupted rotation with its original incoming key
+    // instead of generating yet another one.
+    let resuming = cfg.pending_rotation.is_some();
+    let (new_identity, new_wrapped) = match &cfg.pending_rotation {
+        Some(pending) => {
+            let identity = unwrap_identity(&pending.encrypted_private_key_bytes()?, secret())?;
+            if identity.to_public().to_string() != pending.public_key {
+                bail!("Pending rotation key does not match its wrapped private key; refusing.");
+            }
+            (identity, pending.encrypted_private_key_bytes()?)
+        }
+        None => {
+            let identity = x25519::Identity::generate();
+            let wrapped = wrap_identity(&identity, secret())?;
+            cfg.pending_rotation = Some(config::WrappedIdentity {
+                public_key: identity.to_public().to_string(),
+                encrypted_private_key_b64: general_purpose::STANDARD.encode(&wrapped),
+            });
+            config::save_config_obj(&cfg)?;
+            (identity, wrapped)
+        }
+    };
+    let new_public_key = new_identity.to_public().to_string();
+    let new_key_id = config::key_id_for(&new_public_key);
+
+    let profiles = db::list_profiles()?;
+    let rows = match reencrypt_all(&profiles, &old_identity, &new_identity) {
+        Ok(rows) => rows,
+        Err(e) => {
+            if !resuming {
+                // Nothing was migrated; do not leave a pending key behind
+                // for a rotation that never started.
+                cfg.pending_rotation = None;
+                let _ = config::save_config_obj(&cfg);
+            }
+            return Err(e);
+        }
+    };
+    db::replace_all_encrypted(&rows, &new_key_id)?;
+
+    cfg.previous_identity = Some(config::WrappedIdentity {
+        public_key: cfg.public_key.clone(),
+        encrypted_private_key_b64: cfg.encrypted_private_key_b64.clone(),
+    });
+    cfg.public_key = new_public_key;
+    cfg.encrypted_private_key_b64 = general_purpose::STANDARD.encode(&new_wrapped);
+    cfg.pending_rotation = None;
+    config::save_config_obj(&cfg)?;
+
+    cfg.previous_identity = None;
+    config::save_config_obj(&cfg)?;
+
+    println!(
+        "✅  Rotated to key_id {} — {} entr{} re-encrypted.",
+        new_key_id,
+        rows.len(),
+        if rows.len() == 1 { "y" } else { "ies" }
+    );
+    println!("    Restart `cookie-jar listen`; the extension fetches the new public key itself.");
     Ok(())
 }
 
@@ -1001,5 +1227,112 @@ mod listener_auth_tests {
         assert!(!constant_time_eq(b"abc123", b"abc12"));
         assert!(!constant_time_eq(b"abc", b"abc123"));
         assert!(constant_time_eq(b"", b""));
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+
+    fn dummy_state() -> Arc<ListenerState> {
+        Arc::new(ListenerState {
+            token: "dummy-listener-token".to_string(),
+            public_key: "age1dummy".to_string(),
+            key_id: "0123456789abcdef".to_string(),
+            unlocked: tokio::sync::RwLock::new(None),
+        })
+    }
+
+    fn signed_headers(token: &str, body: &[u8]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        headers.insert("X-Signature", compute_hmac(token, body).parse().unwrap());
+        headers
+    }
+
+    #[tokio::test]
+    async fn pubkey_requires_auth_and_returns_key() {
+        let state = dummy_state();
+        let body = Bytes::from_static(b"{}");
+
+        let (status, _) =
+            pubkey_handler(State(state.clone()), HeaderMap::new(), body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no auth, no pubkey");
+
+        let bad = signed_headers("wrong-dummy-token", &body);
+        let (status, _) = pubkey_handler(State(state.clone()), bad, body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "wrong token rejected");
+
+        let good = signed_headers("dummy-listener-token", &body);
+        let (status, text) = pubkey_handler(State(state), good, body).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: PubkeyResponse = serde_json::from_str(&text).unwrap();
+        assert_eq!(resp.public_key, "age1dummy");
+        assert_eq!(resp.key_id, "0123456789abcdef");
+    }
+
+    #[tokio::test]
+    async fn save_with_stale_or_missing_key_id_is_rejected_before_storage() {
+        let state = dummy_state();
+        for key_id in [None, Some("fedcba9876543210")] {
+            let payload = serde_json::json!({
+                "site": "example.com",
+                "profile": "Default",
+                "encrypted_cookies": "ZHVtbXk=",
+                "key_id": key_id,
+            });
+            let body = Bytes::from(serde_json::to_vec(&payload).unwrap());
+            let headers = signed_headers("dummy-listener-token", &body);
+            let (status, text) =
+                save_handler(State(state.clone()), headers, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "key_id={key_id:?}: {text}");
+        }
+    }
+
+    fn profile(id: i64, blob: Vec<u8>, key_id: Option<String>) -> db::CookieProfile {
+        db::CookieProfile {
+            id,
+            site: "example.com".to_string(),
+            profile: "Default".to_string(),
+            encrypted_cookies: blob,
+            created_at: String::new(),
+            unique_id: None,
+            key_id,
+        }
+    }
+
+    #[test]
+    fn rotation_reencrypts_to_new_key_only() {
+        let old = x25519::Identity::generate();
+        let new = x25519::Identity::generate();
+        let blob = encrypt_to(&old.to_public(), b"dummy cookie text").unwrap();
+        // One legacy row (no key_id) and one already-migrated row.
+        let migrated = encrypt_to(&new.to_public(), b"already dummy").unwrap();
+        let profiles = vec![
+            profile(1, blob, None),
+            profile(
+                2,
+                migrated.clone(),
+                Some(config::key_id_for(&new.to_public().to_string())),
+            ),
+        ];
+        let rows = reencrypt_all(&profiles, &old, &new).unwrap();
+        assert_eq!(decrypt_with(&new, &rows[0].1).unwrap(), b"dummy cookie text");
+        assert!(
+            decrypt_with(&old, &rows[0].1).is_err(),
+            "old key must not decrypt rotated entries"
+        );
+        assert_eq!(rows[1].1, migrated, "already-migrated row kept as-is");
+    }
+
+    #[test]
+    fn rotation_aborts_on_entry_for_another_key() {
+        let old = x25519::Identity::generate();
+        let new = x25519::Identity::generate();
+        let stranger = x25519::Identity::generate();
+        let blob = encrypt_to(&stranger.to_public(), b"dummy").unwrap();
+        let profiles = vec![profile(7, blob, None)];
+        let err = reencrypt_all(&profiles, &old, &new).unwrap_err();
+        assert!(err.to_string().contains("profile 7"), "{err}");
     }
 }
