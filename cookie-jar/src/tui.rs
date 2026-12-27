@@ -434,7 +434,7 @@ fn draw_list(f: &mut Frame, area: ratatui::layout::Rect, app: &mut App) {
         Row::new(vec![
             Cell::from(p.id.to_string()).style(Style::default().fg(C_DIM)),
             Cell::from(p.site.clone()).style(Style::default().fg(C_TEXT)),
-            Cell::from(p.profile.clone()).style(Style::default().fg(C_ACCENT)),
+            Cell::from(p.display_profile()).style(Style::default().fg(C_ACCENT)),
             Cell::from(p.created_at.clone()).style(Style::default().fg(C_DIM)),
         ])
         .height(1)
@@ -492,7 +492,7 @@ fn draw_detail(f: &mut Frame, area: ratatui::layout::Rect, app: &App) {
             ]),
             Line::from(vec![
                 Span::styled("  Profile  ", Style::default().fg(C_DIM)),
-                Span::styled(&p.profile, Style::default().fg(C_ACCENT)),
+                Span::styled(p.display_profile(), Style::default().fg(C_ACCENT)),
             ]),
             Line::from(vec![
                 Span::styled("  Saved    ", Style::default().fg(C_DIM)),

@@ -141,7 +141,12 @@ cookie-jar listen
 cookie-jar list
 ```
 
-Sending cookies to an already-existing `(site, profile)` pair will **update** it in place rather than creating a duplicate.
+Each extension install has its own random ID, made on first use and kept in that browser profile's extension storage. Sending cookies again for the same site from the same install **updates** that install's row in place. Two installs that both keep the profile name `Default` (two browser profiles, Chrome and Firefox, or two machines sharing one jar) get **separate rows**, so neither overwrites the other. `cookie-jar list` tells them apart with the first 8 characters of the ID, e.g. `Default [1a2b3c4d]`. Select rows by their numeric ID.
+
+- The first install that saves a site/profile pair which was stored before install IDs existed takes over that row, keeping its numeric ID. Any other install then gets a row of its own.
+- An older extension that sends no ID keeps the old behaviour: one row per `(site, profile)` among rows that have no ID. A newer extension sending to an older `cookie-jar` also saves the old way, because the older jar ignores the ID.
+- Reinstalling the extension or clearing its storage creates a new ID. The next save then makes a new row, and the old row stays until you `cookie-jar delete <id>` it.
+- The ID only tells installs apart. It is not a credential: saves are still authenticated by the bearer token and HMAC signature.
 
 ---
 

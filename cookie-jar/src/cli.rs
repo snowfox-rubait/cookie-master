@@ -110,6 +110,10 @@ struct SavePayload {
     site: String,
     profile: String,
     encrypted_cookies: String,
+    /// The extension install's identity (#13). Absent from extensions that
+    /// predate it, which then save through the legacy (site, profile) path.
+    #[serde(default)]
+    unique_id: Option<String>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -191,7 +195,19 @@ async fn save_handler(
         }
     };
 
-    match db::save_profile(&payload.site, &payload.profile, &payload.encrypted_cookies) {
+    if let Some(uid) = payload.unique_id.as_deref() {
+        if !db::is_valid_unique_id(uid) {
+            eprintln!("🚫  Rejected save — unique_id is not a lowercase UUID.");
+            return (StatusCode::BAD_REQUEST, "Invalid unique_id".to_string());
+        }
+    }
+
+    match db::save_profile(
+        &payload.site,
+        &payload.profile,
+        payload.unique_id.as_deref(),
+        &payload.encrypted_cookies,
+    ) {
         Ok(action) => {
             let verb = if action == db::SaveAction::Updated { "Updated" } else { "Saved" };
             println!("✅  {} : {} / {}", verb, payload.site, payload.profile);
@@ -455,14 +471,17 @@ pub fn handle_list() -> Result<()> {
         return Ok(());
     }
     println!(
-        "\n{:<5}  {:<30}  {:<20}  {}",
+        "\n{:<5}  {:<30}  {:<31}  {}",
         "ID", "Site", "Profile", "Saved At"
     );
-    println!("{}", "─".repeat(75));
+    println!("{}", "─".repeat(86));
     for p in profiles {
         println!(
-            "{:<5}  {:<30}  {:<20}  {}",
-            p.id, p.site, p.profile, p.created_at
+            "{:<5}  {:<30}  {:<31}  {}",
+            p.id,
+            p.site,
+            p.display_profile(),
+            p.created_at
         );
     }
     println!();

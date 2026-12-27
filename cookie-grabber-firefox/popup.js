@@ -26,6 +26,21 @@ async function saveSettings(publicKey, profile, port, token) {
 
 // NOTE: browser.* (promise API), not chrome.* — Firefox's chrome.* is
 // callback-only and returns undefined, so awaiting it throws.
+// Stable identity of this extension install (#13), separate from the
+// profile name: two installs both left on "Default" must not overwrite each
+// other's row in the jar. Generated once and kept in storage.local, which is
+// per browser profile; never storage.sync, which would share it between
+// profiles and devices. Renaming the profile does not change it.
+async function getInstallId() {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(["jarInstallId"], (r) => {
+      if (r.jarInstallId) { resolve(r.jarInstallId); return; }
+      const id = crypto.randomUUID();
+      chrome.storage.local.set({ jarInstallId: id }, () => resolve(id));
+    });
+  });
+}
+
 // ── Cookies ───────────────────────────────────────────────────────────────────
 
 function formatNetscape(cookies) {
@@ -156,7 +171,12 @@ document.getElementById("send-to-jar").addEventListener("click", async () => {
   setStatus(statusEl, "📡 Sending to Cookie Jar…");
 
   try {
-    const bodyObj = { site: domain, profile: settings.profile, encrypted_cookies: encryptedB64 };
+    const bodyObj = {
+      site: domain,
+      profile: settings.profile,
+      encrypted_cookies: encryptedB64,
+      unique_id: await getInstallId(),
+    };
     const bodyStr = JSON.stringify(bodyObj);
     const signature = await hmacSha256Hex(settings.token, bodyStr);
 
