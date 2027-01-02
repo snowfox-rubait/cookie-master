@@ -1,4 +1,6 @@
-use crate::config::get_db_path;
+use crate::config::{
+    ensure_private_dir, ensure_private_file, get_db_path, tighten_private_file,
+};
 use anyhow::Result;
 use base64::{engine::general_purpose, Engine as _};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -141,12 +143,25 @@ fn migrate_add_unique_id(conn: &Connection) -> Result<()> {
 
 /// Open a connection and guarantee the schema is present.
 fn open_db() -> Result<Connection> {
-    let db_path = get_db_path()?;
-    // Ensure the config directory exists (mirrors what config::save_config does).
+    open_db_at(&get_db_path()?)
+}
+
+/// `open_db` on a given path. The config directory is 0700 and jar.db is
+/// created 0600 before SQLite opens it (SQLite would otherwise create it
+/// with default, world-readable permissions); an existing jar.db from a
+/// pre-fix install is tightened first. The 0700 directory also covers
+/// SQLite's -journal/-wal/-shm sidecars.
+fn open_db_at(db_path: &std::path::Path) -> Result<Connection> {
     if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        ensure_private_dir(parent)?;
     }
-    let conn = Connection::open(&db_path)?;
+    ensure_private_file(db_path)?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        tighten_private_file(std::path::Path::new(&sidecar))?;
+    }
+    let conn = Connection::open(db_path)?;
     // The listener and the CLI can open the jar at the same time; wait for a
     // writer instead of failing at once with SQLITE_BUSY.
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
